@@ -1049,11 +1049,14 @@ fn function_to_string(vm: &mut Vm, this: Value, _: &[Value], _: Id) -> Res {
         return Err(vm.type_error("Function.prototype.toString called on incompatible receiver."));
     };
     let span = match &vm.heap[id as usize].kind {
-        Kind::Closure(c) => c.proto.text,
+        Kind::Closure(c) => c.proto.text.map(|s| (c.proto.source, s)),
         _ => None,
     };
-    if let Some(text) = span.and_then(|[start, end]| vm.code.get(start as usize..end as usize)) {
-        let text = text.to_owned();
+    if let Some(text) = span.and_then(|(src, [start, end])| {
+        vm.source_code(src)
+            .get(start as usize..end as usize)
+            .map(str::to_owned)
+    }) {
         return Ok(vm.string_val(text));
     }
     let nk = vm.names.name;

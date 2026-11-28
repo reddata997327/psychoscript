@@ -15,6 +15,7 @@ import {
   referenceError,
   syntaxError,
   Throw,
+  ToStringTagSymbol,
   typeError,
 } from "./runtime/model.js"
 import {
@@ -30,6 +31,7 @@ import {
   lookup,
   coerceToString,
   define,
+  ErrorObj,
   Fn,
   frozen,
   GeneratorObj,
@@ -90,7 +92,7 @@ import {
   Push,
   Resume,
 } from "./runtime/signals.js"
-import { Source } from "./runtime/source.js"
+import { inHostSource, Source } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
 import type { HostCall, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
@@ -287,6 +289,8 @@ export class Vm {
   sliceStart = -1
   sliced = false
   outcome: Completion | undefined = undefined
+  /** Entry module name when running a linked-module program; undefined for a single-source program. */
+  entryModule: string | undefined = undefined
   /** Round-trip test mode (task C): slice after this many fuel ticks, so the run is saved and restored all through. */
   tripEvery = 0
   /**
@@ -348,6 +352,44 @@ export class Vm {
     frame.origin = undefined
     frame.counted = true
     this.depth = 1
+    this.frames.push(frame)
+  }
+
+  /** Queues a linked-module program: runs each module once in dependency order and returns the entry's value. */
+  startLinked(
+    entry: string,
+    modules: ReadonlyArray<{ readonly source: Source; readonly codes: ReadonlyArray<Code> | RangeError }>,
+  ): void {
+    if (!warmed) warmupVm(this)
+    this.entryModule = entry
+    const bodies: Array<Value> = []
+    const namespaces: Array<Value> = []
+    for (const mod of modules) {
+      this.ctx.sources.set(mod.source.id, mod.source)
+      if (mod.codes instanceof RangeError) {
+        this.outcome = abrupt(mod.codes)
+        return
+      }
+      this.sourceCodes.set(mod.source.id, mod.codes)
+      bodies.push(new Fn(this.ctx.builtins.Function, mod.codes[0]!, EMPTY_CELLS))
+      const ns = new Obj(null)
+      define(ns, ToStringTagSymbol, "Module", { writable: false, enumerable: false, configurable: false })
+      namespaces.push(ns)
+    }
+    const runner = internalCode("$vmRunModules")
+    const frame = this.acquire(runner)
+    frame.fn = null
+    frame.cells = EMPTY_CELLS
+    frame.regs[0] = new Arr(this.ctx.builtins.Array, bodies)
+    frame.regs[1] = new Arr(this.ctx.builtins.Array, namespaces)
+    frame.pc = 0
+    frame.sp = runner.locals
+    frame.thisValue = undefined
+    frame.args = undefined
+    frame.mode = Mode.PROGRAM
+    frame.origin = undefined
+    frame.counted = false
+    this.depth = 0
     this.frames.push(frame)
   }
 
@@ -526,36 +568,61 @@ export class Vm {
    * boundary's own walk raises (copying out the result) has no location: the call that
    * crosses reports it.
    */
-  currentSite(): AstNode | undefined {
+  private findSite(allowHostFallback: boolean): AstNode | undefined {
+    let hostFallback: AstNode | undefined
     for (let i = this.frames.length - 1; i >= 0; i--) {
       const f = this.frames[i]!
       if ((f.code.flags & CodeFlags.INTERNAL) === 0) {
-        return f.code.siteAt(f.pc)
+        const site = f.code.siteAt(f.pc)
+        if ((f.code.flags & CodeFlags.HOST) === 0) return site
+        if (allowHostFallback) hostFallback ??= site
+        continue
       }
       if (f.mode === Mode.BOUNDARY_OUT || f.mode === Mode.REJECT_ONLY) return undefined
-      if (f.origin !== undefined) return f.origin
+      if (f.origin !== undefined) {
+        if (!inHostSource(f.origin)) return f.origin
+        if (allowHostFallback) hostFallback ??= f.origin
+      }
     }
-    return undefined
+    return hostFallback
+  }
+
+  private programSite(): AstNode | undefined {
+    return this.findSite(false)
+  }
+
+  currentSite(): AstNode | undefined {
+    return this.findSite(true)
+  }
+
+  private callSite(frame: Frame, pc: number): AstNode | undefined {
+    if ((frame.code.flags & CodeFlags.HOST) !== 0) return this.programSite() ?? frame.code.siteAt(pc)
+    return callSiteOf(frame, pc)
   }
 
   /** The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`. */
   stackTrace(): string {
-    let trace = ""
-    let shown = 0
-    for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
-      const frame = this.frames[i]!
-      const code = frame.code
-      if ((code.flags & CodeFlags.INTERNAL) !== 0) continue
-      const site = code.siteAt(frame.pc)
-      if (!site?.loc) continue
-      const name = frame.fn ? peek(frame.fn, "name") : undefined
-      trace += stackFrame(
-        site,
-        (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
-      )
-      shown++
+    const format = (skipHost: boolean): string => {
+      let trace = ""
+      let shown = 0
+      for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
+        const frame = this.frames[i]!
+        const code = frame.code
+        if ((code.flags & CodeFlags.INTERNAL) !== 0) continue
+        if (skipHost && (code.flags & CodeFlags.HOST) !== 0) continue
+        const site = code.siteAt(frame.pc)
+        if (!site?.loc) continue
+        const name = frame.fn ? peek(frame.fn, "name") : undefined
+        trace += stackFrame(
+          site,
+          (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
+        )
+        shown++
+      }
+      return trace
     }
-    return trace
+    const program = format(true)
+    return program.length > 0 ? program : format(false)
   }
 
   private exec(): number {
@@ -714,7 +781,7 @@ export class Vm {
           case 19: {
             // Op.GET_GLOBAL
             const name = consts[w >>> 16] as string
-            if ((w & 0xff00) === 0) {
+            if ((w & 0xff00) === 0 && (fcode.flags & CodeFlags.HOST) === 0) {
               const binding = globalScope.get(name)
               if (binding !== undefined) {
                 regs[sp++] = binding.value
@@ -1588,6 +1655,15 @@ export class Vm {
   private execThrow(frame: Frame, val: Value, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
+    if ((frame.code.flags & CodeFlags.HOST) !== 0 && val instanceof ErrorObj && val.failure === undefined) {
+      const site = this.programSite()
+      if (site !== undefined) {
+        const name = peek(val, "name")
+        const message = peek(val, "message")
+        const type = typeof name === "string" && isErrorType(name) ? name : "Error"
+        val.failure = new PendingThrow(type, typeof message === "string" ? message : "", site)
+      }
+    }
     throw new Throw(val)
   }
 
@@ -1647,7 +1723,10 @@ export class Vm {
 
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
-    const binding = this.ctx.globalScope.get(name)
+    const isHost = (fcode.flags & CodeFlags.HOST) !== 0
+    const binding = isHost
+      ? (this.ctx.internalGlobalScope.get(name) ?? this.ctx.globalScope.get(name))
+      : this.ctx.globalScope.get(name)
     if (mode === 2) {
       frame.pc = pc
       frame.sp = sp - 1
@@ -2524,11 +2603,12 @@ export class Vm {
   private execImport(frame: Frame, kind: number, k: number, pc: number, sp: number): number {
     const fcode = frame.code
     const siteNode = fcode.siteAt(pc)
+    const isHost = (fcode.flags & CodeFlags.HOST) !== 0
     if (kind === ImportKind.DYNAMIC) {
       const specifier = frame.regs[sp - 1] as string
       const promise = capability(this.ctx, siteNode)
       try {
-        promise.resolve(this.ctx.namespace(specifier, siteNode))
+        promise.resolve(this.ctx.namespace(specifier, siteNode, isHost))
       } catch (err) {
         if (!(err instanceof PendingThrow)) throw err
         promise.reject(err)
@@ -2538,14 +2618,14 @@ export class Vm {
     }
     const site = fcode.consts[k] as ImportSite
     if (kind === ImportKind.SIDE_EFFECT) {
-      this.ctx.module(site.specifier, siteNode)
+      this.ctx.module(site.specifier, siteNode, isHost)
       return sp
     }
     if (kind === ImportKind.DEFAULT) {
-      frame.regs[sp] = this.ctx.module(site.specifier, siteNode)
+      frame.regs[sp] = this.ctx.module(site.specifier, siteNode, isHost)
       return sp + 1
     }
-    const ns = this.ctx.namespace(site.specifier, siteNode)
+    const ns = this.ctx.namespace(site.specifier, siteNode, isHost)
     if (kind === ImportKind.NAMESPACE) {
       frame.regs[sp] = ns
       return sp + 1
@@ -2782,7 +2862,7 @@ export class Vm {
               : (regs.slice(base, sp) as Array<Value>)
       frame.pc = pc
       frame.sp = base - 2
-      const site = callee.wantsSite ? callSiteOf(frame, pc) : undefined
+      const site = callee.wantsSite ? this.callSite(frame, pc) : undefined
       const res = callee.call(thisVal, args, site)
       if (this.tripEvery === 0) this.fuel -= NATIVE_FUEL
       if (
@@ -2795,11 +2875,11 @@ export class Vm {
         frame.sp = base - 1
         return 0
       }
-      return this.settleNativeResult(frame, res, callee, thisVal, args, false, site ?? callSiteOf(frame, pc), pc)
+      return this.settleNativeResult(frame, res, callee, thisVal, args, false, site ?? this.callSite(frame, pc), pc)
     }
     const args = regs.slice(base, sp) as Array<Value>
     frame.sp = base - 2
-    return this.invokeCallable(frame, callee, thisVal, args, callSiteOf(frame, pc), pc)
+    return this.invokeCallable(frame, callee, thisVal, args, this.callSite(frame, pc), pc)
   }
 
   /**
@@ -2891,7 +2971,8 @@ export class Vm {
       return this.hostResult(callerFrame, result)
     }
 
-    const callNode = site as { readonly callee?: Expression } | undefined
+    // The call's own callee names it: a host source's call is located at the program's frame, whose callee is another.
+    const callNode = callSiteOf(callerFrame, pc) as { readonly callee?: Expression } | undefined
     throw notAFunction(callNode?.callee, site ?? this.currentSite())
   }
 

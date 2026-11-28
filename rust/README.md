@@ -46,7 +46,8 @@ let mesh = HostFunction::new(|_, _| HostValue::TypedArray(TypedArray::from_f32(&
 
 | Reference (`src/index.ts`) | Rust (`crates/psychoscript/src/lib.rs`) |
 |---|---|
-| `Runtime.make({ globals, modules, limits, translate })` | `Runtime::make().globals(..).modules(..).limits(..).translate(..)` |
+| `Runtime.make({ globals, internalGlobals, modules, limits, translate })` | `Runtime::make().globals(..).internal_globals(..).modules(..).limits(..).translate(..)` |
+| `{ entry, sources }` (`ProgramSources`, `SourceFile`, `ModuleSpec`) | `Sources`, `Source`, `Module` |
 | `Host.fn`, `Host.durableFn`, `Host.namespace` | `HostFunction`, `DurableFunction`, `Namespace` |
 | `Host.fail`, `Host.missing` | `Failure::new`, `Failure::missing` |
 | `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_async`, `program`, `compile`, `resume`/`resume_bytes` |
@@ -101,7 +102,7 @@ After a change to the TypeScript reference, regenerate the recordings and commit
 them pass:
 
 ```sh
-bun conformance/generate.ts && bun conformance/host.ts && bun conformance/boundary.ts && bun conformance/streaming.ts
+bun conformance/generate.ts && bun conformance/host.ts && bun conformance/boundary.ts && bun conformance/streaming.ts && bun conformance/modules.ts
 bun conformance/date-locale.ts # the Date locale matrix, its expected output and its differences from ICU4X
 bun conformance/number-locale.ts # the same for Number and BigInt toLocaleString
 ```
@@ -113,8 +114,8 @@ reference, never from hand:
 
 - `conformance/cases/*.js` → `.json` (`generate.ts`), replayed by `bench/tests/conformance.rs`, also in round-trip mode,
   which saves and restores every run at each host stop and loop slice.
-- `conformance/host.json` (`host.ts`), `boundary.json` (`boundary.ts`) and `streaming.json` (`streaming.ts`), replayed
-  by `crates/psychoscript/tests/`.
+- `conformance/host.json` (`host.ts`), `boundary.json` (`boundary.ts`), `streaming.json` (`streaming.ts`) and
+  `modules.json` (`modules.ts`), replayed by `crates/psychoscript/tests/`.
 - Rust-only features have no reference: their expected results are written in Rust's own tests
   (`crates/psychoscript/tests/heap.rs`, `clock.rs`, `typed.rs`, `host_recording.rs`, `value_depth.rs`; the programs
   of `tests/cases/*.js` also run in round-trip mode).

@@ -13,7 +13,7 @@ use crate::host_function::{
     Namespace, Resolved, Returned, SnapshotHooks,
 };
 use crate::object::*;
-use crate::runtime::{Run, Translate, TranslateFunctions, TranslatePromises};
+use crate::runtime::{Module, Run, Translate, TranslateFunctions, TranslatePromises};
 use crate::strings::Atom;
 use crate::value::{Id, Value};
 use crate::vm::{NativeFn, Res, Vm};
@@ -82,6 +82,12 @@ pub const GLOBAL_NAMES: &[&str] = &[
 /// The hidden global the compiler loads modules through. Not an identifier, so programs cannot name it.
 pub const IMPORT_GLOBAL: &str = "%import";
 
+/// Path prefix distinguishing internal host globals from public ones in `InFlight::path` / `FnEntry::path`.
+const INTERNAL_PATH_PREFIX: &str = "\0internal";
+
+/// A source site: `(source_index, byte_offset)`.
+pub type SourceSite = (u32, u32);
+
 /// How a host call settles its promise.
 pub enum Settlement {
     Undefined,
@@ -89,8 +95,8 @@ pub enum Settlement {
     /// A host call's value, or what it threw.
     Host(Box<Settled>),
     /// A value a snapshot couldn't keep (a live response, the reference's `Lost`): the call fails with this message
-    /// once the run resumes, at the call's source offset.
-    Lost(String, Option<u32>),
+    /// once the run resumes, at the call's source site.
+    Lost(String, Option<SourceSite>),
     /// The call interrupts the whole run.
     Interrupted,
 }
@@ -102,8 +108,8 @@ pub struct Settled {
     pub label: String,
     /// The global host function whose `snapshot` hooks save functions in the value, by label.
     pub owner: Option<String>,
-    /// The source offset of the call, where an error converting its value points.
-    pub site: Option<u32>,
+    /// The source site of the call, where an error converting its value points.
+    pub site: Option<SourceSite>,
 }
 
 impl Settlement {
@@ -111,7 +117,7 @@ impl Settlement {
         result: HostResult,
         label: String,
         owner: Option<String>,
-        site: Option<u32>,
+        site: Option<SourceSite>,
     ) -> Self {
         Settlement::Host(Box::new(Settled {
             result,
@@ -196,7 +202,7 @@ pub struct InFlight {
     /// The arguments as they crossed, for a call that starts again on resume.
     pub args: Vec<HostValue>,
     pub owner: Option<String>,
-    pub site: Option<u32>,
+    pub site: Option<SourceSite>,
     pub kind: CallKind,
     /// Whether host functions crossed back among its arguments: a suspend is refused until it completes.
     pub holds_functions: bool,
@@ -286,8 +292,10 @@ pub type Globals = Arc<[(String, HostValue)]>;
 pub struct RunHost {
     /// The run's host globals.
     pub(crate) globals: Globals,
-    /// Module names that load a global, beyond its own name.
-    pub(crate) modules: Arc<[(String, String)]>,
+    /// Host-internal globals visible only to host-marked sources.
+    pub(crate) internal_globals: Globals,
+    /// Modules registered on the runtime (global aliases and source modules).
+    pub(crate) modules: Arc<[(String, Module)]>,
     pub(crate) translate: Translate,
     /// The run as its globals see it: its id and metadata.
     pub(crate) run: Run,
@@ -336,7 +344,7 @@ pub struct Restart {
     pub path: Option<Vec<HostString>>,
     pub args: Vec<HostValue>,
     pub owner: Option<String>,
-    pub site: Option<u32>,
+    pub site: Option<SourceSite>,
     pub start: Start,
 }
 
@@ -381,12 +389,14 @@ impl RunHost {
 
     pub(crate) fn new(
         globals: Globals,
-        modules: Arc<[(String, String)]>,
+        internal_globals: Globals,
+        modules: Arc<[(String, Module)]>,
         translate: Translate,
         run: Run,
     ) -> Self {
         Self {
             globals,
+            internal_globals,
             modules,
             translate,
             run,
@@ -423,6 +433,7 @@ impl RunHost {
         Self::new(
             Arc::from([]),
             Arc::from([]),
+            Arc::from([]),
             Translate::default(),
             Run::new(None, Data::Null),
         )
@@ -448,7 +459,7 @@ impl RunHost {
     pub(crate) fn call(
         &self,
         call: u64,
-        site: Option<(u32, std::sync::Arc<str>)>,
+        site: Option<(u32, std::sync::Arc<str>, Option<std::sync::Arc<str>>)>,
     ) -> crate::host_function::Call {
         crate::host_function::Call::new(self.run.id.clone(), call, self.suspending.clone(), site)
     }
@@ -496,7 +507,7 @@ impl RunHost {
     /// The snapshot hooks of the global host function labelled `owner`.
     pub(crate) fn hooks(&self, owner: &str) -> Option<SnapshotHooks> {
         let mut found = None;
-        for (name, value) in self.globals.iter() {
+        for (name, value) in self.globals.iter().chain(self.internal_globals.iter()) {
             labeled_functions(value, name, &mut |label, f| {
                 if found.is_none() && label == owner {
                     found = f.snapshot.clone();
@@ -509,8 +520,12 @@ impl RunHost {
     /// The function at `path` among the globals now, through objects and namespaces, as the reference's
     /// `hosts.resolve` finds it for a resumed call.
     pub(crate) fn resolve(&self, path: &[HostString]) -> Option<Callee> {
-        let (first, rest) = path.split_first()?;
-        let mut at = &self.globals.iter().find(|(name, _)| first == name)?.1;
+        let (source, sub) = match path.first() {
+            Some(first) if first == INTERNAL_PATH_PREFIX => (&self.internal_globals, &path[1..]),
+            _ => (&self.globals, path),
+        };
+        let (first, rest) = sub.split_first()?;
+        let mut at = &source.iter().find(|(name, _)| first == name)?.1;
         for (index, key) in rest.iter().enumerate() {
             match at {
                 HostValue::Namespace(ns) => {
@@ -558,13 +573,38 @@ pub(crate) fn labeled_functions(
 
 // ---------- setup ----------
 
-/// Defines the host globals the program refers to: `require`, the import hook, and the run's host globals. The rest
-/// are made only if a module import asks for them, so a run pays only for the globals it uses.
-pub fn install(vm: &mut Vm, referenced: &[Atom]) {
+/// Defines the host globals the program refers to: `require`, the import hook, public host globals, and (when
+/// the program has host-marked sources) internal host globals. The rest are made only if a module import asks for them.
+pub fn install(vm: &mut Vm, referenced: &[Atom], has_host_sources: bool) {
     for &a in referenced {
         let name = vm.atoms.text(a).to_owned();
         define_host_global(vm, &name);
+        if has_host_sources {
+            define_internal_global(vm, &name);
+        }
     }
+}
+
+/// Defines one host-internal global by name in `vm.internal_global_map`; false when there is none.
+fn define_internal_global(vm: &mut Vm, name: &str) -> bool {
+    let globals = vm.host.internal_globals.clone();
+    let Some((_, value)) = globals.iter().find(|(n, _)| n == name) else {
+        return false;
+    };
+    let place = Place {
+        global: Some(vec![INTERNAL_PATH_PREFIX.into(), name.into()]),
+        installed: true,
+        within: None,
+    };
+    let v = from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef);
+    let a = vm.atoms.intern(name);
+    vm.internal_global_map.insert(a, v);
+    true
+}
+
+/// Whether the run's host-internal globals have one by this name.
+pub(crate) fn has_internal_global(vm: &Vm, name: &str) -> bool {
+    vm.host.internal_globals.iter().any(|(n, _)| n == name)
 }
 
 /// Defines one host global by name; false when there is none.
@@ -698,7 +738,7 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
 
 /// What a host function threw, as the program sees it: a failure keeps its kind and suggestions, and a
 /// [`HostValue::Located`] is an error of its class located at `site`, the call's, with its own fields.
-fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>) -> Value {
+fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<SourceSite>) -> Value {
     match thrown {
         HostValue::Located(he) => {
             let proto = error_proto(vm, he.name.as_str().unwrap_or_default());
@@ -723,17 +763,17 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
     }
 }
 
-/// Points an error the VM made, not yet located, at a host call's source offset.
-pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<u32>) {
+/// Points an error the VM made, not yet located, at a host call's source site.
+pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<SourceSite>) {
     if let Value::Obj(id) = e
         && let Kind::Error(Some(f)) = &mut vm.heap[*id as usize].kind
         && f.offset.is_none()
+        && let Some((src, o)) = site
     {
-        f.offset = site;
-        if let Some(o) = site {
-            let id = *id;
-            vm.locate_stack(id, o);
-        }
+        f.source = src;
+        f.offset = Some(o);
+        let id = *id;
+        vm.locate_stack(id, src, o);
     }
 }
 
@@ -862,14 +902,14 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     // What the arguments can't cross fails at the call, as the reference locates it.
     let crossed = match crossed {
         Err(e) => {
-            let site = vm.call_offset();
+            let site = vm.call_source_site();
             locate_at(vm, &e, site);
             Err(e)
         }
         ok => ok,
     };
     if concurrent {
-        let site = vm.call_offset();
+        let site = vm.call_source_site();
         // The program runs on while the call works: it gets copies of the bytes of the typed arrays it was passed.
         copy_lends(vm);
         let host_args = match crossed {
@@ -924,9 +964,11 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     };
     let call_id = vm.host.next_call();
     vm.host.enter_sync(call_id, target.label.clone());
-    let call = vm
-        .host
-        .call(call_id, vm.call_offset().map(|o| (o, vm.code.clone())));
+    let call = vm.host.call(
+        call_id,
+        vm.call_source_site()
+            .map(|(src, o)| (o, vm.source_arc(src), vm.source_name_arc(src))),
+    );
     // Host work, which neither the CPU time nor the stretch under `Limits::slice_ms` counts.
     let span = vm.host_span();
     let returned = match home_of(vm) {
@@ -968,17 +1010,17 @@ fn sync_result(
             Err(Value::Undef)
         }
         Returned::Now(Ok(v)) => {
-            let site = vm.call_offset();
+            let site = vm.call_source_site();
             let v = result_from_host(vm, v, &target.label, target.owner.as_deref())
                 .inspect_err(|e| locate_at(vm, e, site))?;
             Ok(if f.thenable { promise_like(vm, v) } else { v })
         }
         Returned::Now(Err(thrown)) => {
-            let site = vm.call_offset();
+            let site = vm.call_source_site();
             Err(thrown_value(vm, &thrown, &target.label, site))
         }
         Returned::Pending(work) => {
-            let site = vm.call_offset();
+            let site = vm.call_source_site();
             let p = vm.new_promise();
             let (label, owner) = (target.label.clone(), target.owner.clone());
             let future: BoxFuture<'_, Settlement> =
@@ -1144,7 +1186,11 @@ fn track(
 
 /// Starts an async or durable call whose promise is `p`, or starts one again on resume.
 fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: bool) {
-    let call = vm.host.call(r.call, r.site.map(|o| (o, vm.code.clone())));
+    let call = vm.host.call(
+        r.call,
+        r.site
+            .map(|(src, o)| (o, vm.source_arc(src), vm.source_name_arc(src))),
+    );
     let home = home_of(vm);
     let detached = Arc::new(AtomicBool::new(false));
     let (label, owner, site) = (r.label.clone(), r.owner.clone(), r.site);
@@ -2360,8 +2406,18 @@ fn module_name(specifier: &str) -> &str {
     specifier.strip_prefix("node:").unwrap_or(specifier)
 }
 
-fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
+fn global_value(vm: &mut Vm, name: &str, allow_internal: bool) -> Option<Value> {
     let a = vm.atoms.intern(name);
+    if allow_internal {
+        if !vm.internal_global_map.contains_key(&a) && has_internal_global(vm, name) {
+            define_internal_global(vm, name);
+        }
+        if let Some(v) = vm.internal_global_map.get(&a)
+            && !matches!(v, Value::Undef)
+        {
+            return Some(*v);
+        }
+    }
     if !vm.global_map.contains_key(&a)
         && (has_host_global(vm, name) || !crate::builtins::ensure_global(vm, name))
     {
@@ -2374,23 +2430,38 @@ fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
 }
 
 /// A module, as `require` returns it and a default import binds it: a global, by its Node module name.
-fn module(vm: &mut Vm, specifier: &str) -> Res {
+fn module(vm: &mut Vm, specifier: &str, allow_internal: bool) -> Res {
     let name = module_name(specifier).to_owned();
-    if let Some(v) = vm.host.modules_loaded.get(&name) {
+    let cache_key = if allow_internal {
+        format!("\0host:{specifier}")
+    } else {
+        name.clone()
+    };
+    if let Some(v) = vm.host.modules_loaded.get(&cache_key) {
         return Ok(*v);
     }
-    // A module name the runtime maps to a global.
+    // A module name the runtime maps to a global; an internal module is refused to non-host callers even if a
+    // public global shares its name, matching the reference's `resolveModule`.
     let modules = vm.host.modules.clone();
-    let named = modules
-        .iter()
-        .find(|(m, _)| *m == name)
-        .map(|(_, global)| global.as_str());
-    let found = match global_value(vm, &name) {
-        Some(v) => Some(v),
-        None => match named.and_then(|global| global_value(vm, global)) {
+    let spec = crate::link::lookup_module(specifier, &modules).map(|(_, m)| m);
+    let forbidden = matches!(
+        spec,
+        Some(Module::Global { internal: true, .. } | Module::Source { internal: true, .. })
+    ) && !allow_internal;
+    let found = if forbidden {
+        None
+    } else {
+        let named = match spec {
+            Some(Module::Global { name, .. }) => Some(name.as_str()),
+            _ => None,
+        };
+        match global_value(vm, &name, allow_internal) {
             Some(v) => Some(v),
-            None => alias(vm, &name)?,
-        },
+            None => match named.and_then(|global| global_value(vm, global, allow_internal)) {
+                Some(v) => Some(v),
+                None => alias(vm, &name, allow_internal)?,
+            },
+        }
     };
     let Some(found) = found else {
         let message = cannot_import(specifier);
@@ -2398,14 +2469,14 @@ fn module(vm: &mut Vm, specifier: &str) -> Res {
         // A failure, as the reference throws it at the import: the diagnostic says where.
         return Err(vm.failure(proto, &message, DiagnosticKind::ExecutionFailure));
     };
-    vm.host.modules_loaded.insert(name, found);
+    vm.host.modules_loaded.insert(cache_key, found);
     Ok(found)
 }
 
 /// The globals that provide Node's other names for them.
-fn alias(vm: &mut Vm, name: &str) -> Result<Option<Value>, Value> {
+fn alias(vm: &mut Vm, name: &str, allow_internal: bool) -> Result<Option<Value>, Value> {
     Ok(match name {
-        "fs/promises" => match global_value(vm, "fs") {
+        "fs/promises" => match global_value(vm, "fs", allow_internal) {
             Some(fs @ Value::Obj(_)) => {
                 let key = vm.atoms.intern("promises");
                 match vm.get(&fs, key)? {
@@ -2415,9 +2486,9 @@ fn alias(vm: &mut Vm, name: &str) -> Result<Option<Value>, Value> {
             }
             _ => None,
         },
-        "url" => pick(vm, &["URL", "URLSearchParams"]),
-        "util" => pick(vm, &["TextEncoder", "TextDecoder"]),
-        "buffer" => pick(vm, &["Buffer", "atob", "btoa"]),
+        "url" => pick(vm, &["URL", "URLSearchParams"], allow_internal),
+        "util" => pick(vm, &["TextEncoder", "TextDecoder"], allow_internal),
+        "buffer" => pick(vm, &["Buffer", "atob", "btoa"], allow_internal),
         _ => None,
     })
 }
@@ -2487,10 +2558,10 @@ fn is_runtime_module(specifier: &str) -> bool {
         || CORE_MODULES.contains(&specifier.split('/').next().unwrap_or_default())
 }
 
-fn pick(vm: &mut Vm, names: &[&str]) -> Option<Value> {
+fn pick(vm: &mut Vm, names: &[&str], allow_internal: bool) -> Option<Value> {
     let found: Vec<(&str, Value)> = names
         .iter()
-        .filter_map(|n| global_value(vm, n).map(|v| (*n, v)))
+        .filter_map(|n| global_value(vm, n, allow_internal).map(|v| (*n, v)))
         .collect();
     if found.is_empty() {
         return None;
@@ -2504,10 +2575,14 @@ fn pick(vm: &mut Vm, names: &[&str]) -> Option<Value> {
 }
 
 /// What `import * as` and `import()` see: the module's own properties, and the module itself as `default`.
-fn namespace(vm: &mut Vm, specifier: &str) -> Res {
-    let module = module(vm, specifier)?;
-    let name = module_name(specifier).to_owned();
-    if let Some(v) = vm.host.namespaces.get(&name) {
+fn namespace(vm: &mut Vm, specifier: &str, allow_internal: bool) -> Res {
+    let module = module(vm, specifier, allow_internal)?;
+    let cache_key = if allow_internal {
+        format!("\0host:{specifier}")
+    } else {
+        module_name(specifier).to_owned()
+    };
+    if let Some(v) = vm.host.namespaces.get(&cache_key) {
         return Ok(*v);
     }
     let id = vm.alloc(Obj::new(None, Kind::Ordinary));
@@ -2518,7 +2593,7 @@ fn namespace(vm: &mut Vm, specifier: &str) -> Res {
     }
     let key = vm.atoms.intern("default");
     vm.define(id, key, module);
-    vm.host.namespaces.insert(name, Value::Obj(id));
+    vm.host.namespaces.insert(cache_key, Value::Obj(id));
     Ok(Value::Obj(id))
 }
 
@@ -2527,7 +2602,8 @@ fn require_native(vm: &mut Vm, _this: Value, args: &[Value], _callee: Id) -> Res
         return Err(vm.type_error("require expects a module name string."));
     };
     let specifier = crate::strings::host_text(vm.text(*s)).into_owned();
-    module(vm, &specifier)
+    let allow_internal = vm.caller_is_host();
+    module(vm, &specifier, allow_internal)
 }
 
 /// The compiler's import hook: `%import(specifier, kind, name)`. Kinds: 0 a default import, 1 a namespace, 2 a
@@ -2546,11 +2622,12 @@ fn import_native(vm: &mut Vm, _this: Value, args: &[Value], _callee: Id) -> Res 
         Some(Value::Num(n)) => *n as u8,
         _ => 0,
     };
+    let allow_internal = vm.caller_is_host();
     match kind {
-        0 => module(vm, &specifier),
-        1 => namespace(vm, &specifier),
+        0 => module(vm, &specifier, allow_internal),
+        1 => namespace(vm, &specifier, allow_internal),
         2 => {
-            let ns = namespace(vm, &specifier)?;
+            let ns = namespace(vm, &specifier, allow_internal)?;
             let Some(Value::Str(name)) = args.get(2) else {
                 return Ok(Value::Undef);
             };
@@ -2563,14 +2640,14 @@ fn import_native(vm: &mut Vm, _this: Value, args: &[Value], _callee: Id) -> Res 
             }
             Ok(vm.get_obj(ns_id, key))
         }
-        3 => module(vm, &specifier).map(|_| Value::Undef),
+        3 => module(vm, &specifier, allow_internal).map(|_| Value::Undef),
         _ => {
             let p = vm.new_promise();
-            match namespace(vm, &specifier) {
+            match namespace(vm, &specifier, allow_internal) {
                 Ok(ns) => vm.fulfill(p, ns),
                 // The rejection reports the `import()`, as the reference locates it.
                 Err(e) => {
-                    let site = vm.call_offset();
+                    let site = vm.call_source_site();
                     locate_at(vm, &e, site);
                     vm.reject(p, e)
                 }
@@ -2601,7 +2678,7 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
     };
     listed.map_err(|thrown| {
         let label = vm.ns_label(&ns);
-        let site = vm.call_offset();
+        let site = vm.call_source_site();
         thrown_value(vm, &thrown, &label, site)
     })
 }

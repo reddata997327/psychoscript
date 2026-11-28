@@ -312,6 +312,8 @@ export const CodeFlags = {
   METHOD: 1 << 11,
   /** A class's hidden field-initializer function. */
   FIELD_INIT: 1 << 12,
+  /** Code belonging to a host-marked source: errors locate at the nearest non-host frame and internal globals are visible. */
+  HOST: 1 << 13,
 } as const
 
 /** Constant pool descriptors. */

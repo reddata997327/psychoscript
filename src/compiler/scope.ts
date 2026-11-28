@@ -1,4 +1,6 @@
 import type {
+  AnonymousClassDeclaration,
+  AnonymousFunctionDeclaration,
   CallExpression,
   AnyNode,
   ArrowFunctionExpression,
@@ -20,6 +22,7 @@ import type {
 } from "acorn"
 import type { Source } from "../runtime/source.js"
 import { CodeFlags } from "../opcodes.js"
+import type { LinkedModule } from "./link.js"
 
 /**
  * The `super(...args)` of each default derived constructor: it passes its arguments on as they are, without iterating
@@ -27,7 +30,7 @@ import { CodeFlags } from "../opcodes.js"
  */
 export const defaultSuperCalls = new WeakSet<CallExpression>()
 
-type FunctionNode = Program | FunctionDeclaration | FunctionExpression | ArrowFunctionExpression
+type FunctionNode = Program | FunctionDeclaration | AnonymousFunctionDeclaration | FunctionExpression | ArrowFunctionExpression
 
 type DeclKind = "var" | "let" | "const" | "function" | "param" | "catch" | "import" | "self" | "this" | "arguments" | "home" | "newTarget"
 
@@ -45,7 +48,7 @@ export type Decl = {
 
 export class Scope {
   readonly decls = new Map<string, Decl>()
-  readonly hoistedFunctions: Array<{ readonly node: FunctionDeclaration; fnIndex: number; readonly decl: Decl }> = []
+  readonly hoistedFunctions: Array<{ readonly node: FunctionDeclaration | AnonymousFunctionDeclaration; fnIndex: number; readonly decl: Decl }> = []
 
   constructor(readonly parent: Scope | undefined) {}
 }
@@ -106,7 +109,7 @@ export type ScopeAnalysis = {
   readonly fieldKeys: ReadonlyMap<PropertyDefinition, Identifier>
 }
 
-export type ClassNode = ClassDeclaration | ClassExpression
+export type ClassNode = ClassDeclaration | AnonymousClassDeclaration | ClassExpression
 
 /** The class elements compiled so far: methods, accessors and fields with plain or computed names. Anything else is refused. */
 export const supportedClassMember = (member: ClassNode["body"]["body"][number]): boolean =>
@@ -129,7 +132,10 @@ const skipStatic = (code: string, start: number): number => {
   return at
 }
 
-export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis => {
+export const analyzeScopes = (source: Source, internal = false, linked?: LinkedModule): ScopeAnalysis => {
+  const modulesParam: Identifier | undefined = linked
+    ? ({ type: "Identifier", name: "%modules", start: 0, end: 0 } as Identifier)
+    : undefined
   const functions: Array<FunctionInfo> = []
   const nodeToFunction = new Map<FunctionNode, FunctionInfo>()
   const scopeOfNode = new Map<AnyNode, Scope>()
@@ -170,7 +176,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     const index = functions.length
     const isProgram = node.type === "Program"
     const isArrow = node.type === "ArrowFunctionExpression"
-    const params: ReadonlyArray<Pattern> = isProgram ? [] : node.params
+    const params: ReadonlyArray<Pattern> = isProgram ? (modulesParam ? [modulesParam] : []) : node.params
     const simple = params.every((p) => p.type === "Identifier")
 
     let flags = 0
@@ -179,6 +185,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     if (!isProgram && node.generator) flags |= CodeFlags.GENERATOR
     if (simple) flags |= CodeFlags.SIMPLE_PARAMS
     if (internal) flags |= CodeFlags.INTERNAL
+    if (linked?.host) flags |= CodeFlags.HOST
     if (isProgram) flags |= CodeFlags.PROGRAM
 
     const selfScope = node.type === "FunctionExpression" && node.id ? new Scope(parentScope) : undefined
@@ -191,7 +198,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       node,
       text: { start: node.start, end: node.end },
       parentIndex: parentFnIndex,
-      name: isProgram ? "<program>" : isArrow ? "" : (className ?? node.id?.name ?? ""),
+      name: isProgram ? (linked?.name ?? "<program>") : isArrow ? "" : (className ?? node.id?.name ?? ""),
       flags,
       length: lengthEnd === -1 ? params.length : lengthEnd,
       params,
@@ -219,7 +226,15 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       fnInfo.argumentsDecl = addDecl(paramScope, fnInfo, "arguments", "arguments", true)
     }
     for (const name of paramNames) addDecl(paramScope, fnInfo, name, "param", true)
-    for (const param of params) visitPattern(param, paramScope, fnInfo)
+    if (!isProgram) for (const param of params) visitPattern(param, paramScope, fnInfo)
+    if (isProgram && linked) {
+      for (const origin of linked.exports.values()) {
+        if (origin.kind === "local" && origin.localName === "%default") {
+          addDecl(bodyScope, fnInfo, "%default", "const", false)
+          break
+        }
+      }
+    }
 
     if (node.type !== "Program" && node.body.type !== "BlockStatement") visitExpression(node.body, bodyScope, fnInfo)
     else {
@@ -254,13 +269,28 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
         for (const spec of stmt.specifiers) addDecl(lexicalScope, fnInfo, spec.local.name, "import", false)
       }
     }
-    for (const stmt of stmts) if (stmt.type === "VariableDeclaration") declareLexical(stmt, lexicalScope, fnInfo)
-    for (const stmt of stmts)
-      if (stmt.type === "ClassDeclaration" && stmt.id) addDecl(lexicalScope, fnInfo, stmt.id.name, "let", true)
     for (const stmt of stmts) {
-      if (stmt.type !== "FunctionDeclaration" || !stmt.id || (internal && isProgram)) continue
-      const decl = addDecl(lexicalScope, fnInfo, stmt.id.name, "function", true)
-      lexicalScope.hoistedFunctions.push({ node: stmt, fnIndex: -1, decl })
+      const inner = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt
+      if (inner?.type === "VariableDeclaration") declareLexical(inner, lexicalScope, fnInfo)
+    }
+    for (const stmt of stmts) {
+      const inner =
+        stmt.type === "ExportNamedDeclaration" || stmt.type === "ExportDefaultDeclaration" ? stmt.declaration : stmt
+      if (inner?.type === "ClassDeclaration" && inner.id) addDecl(lexicalScope, fnInfo, inner.id.name, "let", true)
+    }
+    for (const stmt of stmts) {
+      if (stmt.type === "ExportDefaultDeclaration" && stmt.declaration.type === "FunctionDeclaration") {
+        const fn = stmt.declaration
+        const decl = fn.id
+          ? addDecl(lexicalScope, fnInfo, fn.id.name, "function", true)
+          : lexicalScope.decls.get("%default")!
+        lexicalScope.hoistedFunctions.push({ node: fn, fnIndex: -1, decl })
+        continue
+      }
+      const fn = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt
+      if (fn?.type !== "FunctionDeclaration" || !fn.id || (internal && isProgram)) continue
+      const decl = addDecl(lexicalScope, fnInfo, fn.id.name, "function", true)
+      lexicalScope.hoistedFunctions.push({ node: fn, fnIndex: -1, decl })
     }
     if (lexicalScope === varScope) for (const stmt of stmts) collectVars(stmt, varScope, fnInfo)
   }
@@ -271,6 +301,9 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     fnInfo: FunctionInfo,
   ) => {
     switch (stmt?.type) {
+      case "ExportNamedDeclaration":
+        if (stmt.declaration) collectVars(stmt.declaration, varScope, fnInfo)
+        break
       case "VariableDeclaration":
         if (stmt.kind !== "var") break
         for (const d of stmt.declarations) {
@@ -393,6 +426,22 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
         if (stmt.handler) visitCatchClause(stmt.handler, scope, varScope, fnInfo)
         if (stmt.finalizer) visitBlock(stmt.finalizer, new Scope(scope), varScope, fnInfo)
         break
+      case "ExportNamedDeclaration":
+        if (stmt.declaration) visitStatement(stmt.declaration, scope, varScope, fnInfo)
+        break
+      case "ExportDefaultDeclaration": {
+        const decl = stmt.declaration
+        if (decl.type === "FunctionDeclaration") {
+          const childFn = visitFunction(decl, scope, fnInfo.index, decl.id?.name ?? "default")
+          const hoisted = scope.hoistedFunctions.find((h) => h.node === decl)
+          if (hoisted) hoisted.fnIndex = childFn.index
+        } else if (decl.type === "ClassDeclaration") {
+          visitClass(decl, scope, fnInfo, decl.id ? undefined : "default")
+        } else {
+          visitExpression(decl, scope, fnInfo)
+        }
+        break
+      }
       case "ClassDeclaration":
         visitClass(stmt, scope, fnInfo)
         break
@@ -538,7 +587,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
   }
 
   // The class body sees its own name as an immutable binding; the constructor and methods are functions in it.
-  function visitClass(node: ClassNode, scope: Scope, fnInfo: FunctionInfo): void {
+  function visitClass(node: ClassNode, scope: Scope, fnInfo: FunctionInfo, defaultName?: string): void {
     if (!node.body.body.every(supportedClassMember)) return
     const classScope = new Scope(scope)
     scopeOfNode.set(node, classScope)
@@ -547,7 +596,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     const methods = node.body.body.filter((m) => m.type === "MethodDefinition")
     const ctor = methods.find((m) => m.kind === "constructor")?.value ?? defaultConstructor(node)
     classConstructors.set(node, ctor)
-    const ctorInfo = visitFunction(ctor, classScope, fnInfo.index, node.id?.name ?? "")
+    const ctorInfo = visitFunction(ctor, classScope, fnInfo.index, node.id?.name ?? defaultName ?? "")
     ctorInfo.flags |= CodeFlags.CLASS_CONSTRUCTOR | CodeFlags.METHOD
     // A class is its constructor, and its source text is the whole class.
     ctorInfo.text = { start: node.start, end: node.end }

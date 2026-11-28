@@ -42,8 +42,14 @@ pub enum Op {
     SetUpval(u32),
     GetGlobal(u32),
     TypeofGlobal(u32),
+    /// Global lookup in a host-marked source: reads internal host globals over public globals.
+    GetHostGlobal(u32),
+    /// `typeof` on a global in a host-marked source.
+    TypeofHostGlobal(u32),
     ThrowConst(Atom),
     ThrowRef(Atom),
+    /// Seals the module namespace object on top of the stack (non-writable, non-configurable, non-extensible) and pops it.
+    SealModule,
     /// Throws a `TypeError` with a constant message, for syntax that is only rejected when it runs.
     ThrowType(u32),
     /// Throws the `UnsupportedSyntax` `SyntaxError` for the syntax whose ESTree node type is the string constant: the
@@ -305,6 +311,14 @@ pub struct FuncProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_program: bool,
+    /// Top-level body of a linked module (returns a Promise to the linker, formats without a function name in stacks).
+    pub is_module: bool,
+    /// Index into `Vm::sources` (`0` for single-source programs).
+    pub source: u32,
+    /// Function belongs to a host-marked source: errors locate at the nearest non-host frame and internal globals are visible.
+    pub is_host: bool,
+    /// Compiler-synthesized internal code (linked-module runner or live export getter): omitted from stacks and sites.
+    pub is_internal: bool,
     /// A class constructor: `CLASS_BASE` or `CLASS_DERIVED`, else 0. Only `new` may call it.
     pub class: u8,
     /// An arrow that reads its method's home object (`super`): it takes it when it is made.
@@ -381,19 +395,31 @@ pub enum Site {
     Key,
 }
 
+/// Metadata for one source file in a compiled program.
+#[derive(Clone, Debug)]
+pub struct SourceMeta {
+    pub name: Option<Arc<str>>,
+    pub code: Arc<str>,
+    pub host: bool,
+}
+
 #[derive(Clone)]
 pub struct Program {
     pub protos: Vec<Arc<FuncProto>>,
     pub consts: Vec<crate::value::Value>,
     /// The BigInt constants, by their index in `consts`, which holds them once the program loads (`Vm::load_bigints`).
     pub bigints: Vec<(u32, num_bigint::BigInt)>,
-    /// Global names referenced by `GetGlobal`, by slot.
+    /// Global names referenced by `GetGlobal` / `GetHostGlobal`, by slot.
     pub globals: Vec<Atom>,
     /// The strings of each tagged template site, for `Template`.
     pub templates: Vec<TemplateSite>,
     /// Whether it names `constructor`, through which it may reach a built-in constructor without its global (see
     /// `builtins::ensure_program`).
     pub names_constructor: bool,
+    /// Number of linked modules (`0` for single-source programs).
+    pub module_count: u32,
+    /// Source metadata indexed by `FuncProto::source` (empty for single-source programs until loaded).
+    pub sources: Vec<SourceMeta>,
 }
 
 /// A tagged template's text: each part cooked (`None` for an invalid escape) and raw, as string constants.

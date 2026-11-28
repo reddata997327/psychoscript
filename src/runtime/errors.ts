@@ -28,7 +28,7 @@ import type { Interpreter } from "./interpreter.js"
 import { Invoke } from "./signals.js"
 import { withPrimitives, withReads } from "./callback.js"
 import { formatValue } from "../stdlib/console.js"
-import { inPrelude } from "./source.js"
+import { inHostSource, inPrelude, sourceOf } from "./source.js"
 
 /**
  * A host error's message as text. A host can store anything there; an object must not cross as itself, and turning it
@@ -51,7 +51,7 @@ export const errorType = (error: Error): ErrorType => {
 
 export const normalizeError = (error: unknown): Diagnostic => {
   if (error instanceof PendingThrow) {
-    const location = error.node?.loc ? sourceLocation(error.node) : undefined
+    const location = error.node?.loc ? sourceLocation(error.node, sourceOf(error.node)?.moduleName) : undefined
     return {
       kind: error.kind,
       message: `${error.type}: ${error.message}${formatLocation(location)}`,
@@ -111,7 +111,14 @@ export const normalizeError = (error: unknown): Diagnostic => {
  */
 export const locate = (error: unknown, node?: AstNode): unknown => {
   if (error instanceof PendingThrow) {
-    if ((error.node === undefined || inPrelude(error.node)) && node) error.node = node
+    if (
+      (error.node === undefined ||
+        inPrelude(error.node) ||
+        (inHostSource(error.node) && node !== undefined && !inHostSource(node))) &&
+      node
+    ) {
+      error.node = node
+    }
     return error
   }
   if (error instanceof Error && !(error instanceof HostFailure)) {
@@ -147,12 +154,13 @@ export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstN
 }
 
 /**
- * One V8-style `stack` line for a program site: `at name (<program>:line:col)`, or `at <program>:line:col` at top
- * level. The location is in the submitted source and never names a host file.
+ * One V8-style `stack` line for a program site: `at name (module:line:col)`, or `at module:line:col` at top
+ * level, with `<program>` for a single-source program.
  */
 export const stackFrame = (node: AstNode, name?: string): string => {
-  const location = sourceLocation(node)
-  const at = `<program>:${location.line}:${location.column}`
+  const location = sourceLocation(node, sourceOf(node)?.moduleName)
+  const label = location.module ?? "<program>"
+  const at = `${label}:${location.line}:${location.column}`
   return `\n    at ${name === undefined ? at : `${name} (${at})`}`
 }
 

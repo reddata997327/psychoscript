@@ -36,8 +36,16 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       `import * as m from "m"`, `import "m"`, `require("m")`, and `await import("m")`, with `node:fs` naming the
       same module as `fs` and `fs/promises`, `url`, `util`, and `buffer` mapped to their globals. Imports load before
       the program runs; a default import binds the module itself and the namespace adds it as `default`, the way
-      Node presents a CommonJS module. Anything else throws, and `import()` of it rejects. `export` is a parse error,
-      and an import below the top level throws.
+      Node presents a CommonJS module. Anything else throws, and `import()` of it rejects. In a single-source program,
+      `export` is a parse error, and an import below the top level throws.
+- [x] Compile-time linked ES modules: pass `{ entry, sources }` to `compile`, `execute`, or `program` (with optional
+      source or global entries in `Runtime.make({ modules })` and host-only `internalGlobals`). Supports named, default,
+      namespace (`* as`), side-effect, and named re-export (`export { … } from`) forms with read-only module
+      namespaces; exports are captured when each module finishes evaluating (live mutable bindings and `export *` are
+      not supported). Each reachable module runs once in dependency order (including top-level `await`); cycles and
+      unknown or missing exports fail at compile time. Diagnostics and `stack` lines name the module instead of
+      `<program>`. Sources marked `host: true` locate errors at the nearest non-host frame and may read
+      `internalGlobals` and `internal: true` modules. Snapshots and suspend/resume round-trip across linked modules.
 - [x] Cooperative timeout, output bounding, and unrestricted host-call concurrency.
 - [x] The timeout fires between interpreter steps, so one built-in is bounded in what it may build: strings up to
       2^24 characters (`repeat`, `pad*`, `concat`, `join`, `+`, template literals, `JSON.stringify`), arrays up to

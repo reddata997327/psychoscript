@@ -202,9 +202,12 @@ fn hex(h: u64) -> String {
     format!("{h:016x}")
 }
 
-/// The shape of a run's host globals: their names, the functions among them by label (with whether they have
-/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
-pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
+/// The shape of a run's host globals (public and internal): their names, the functions among them by label (with
+/// whether they have `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
+pub(crate) fn hosts_id(
+    globals: &[(String, HostValue)],
+    internal_globals: &[(String, HostValue)],
+) -> String {
     fn shape(v: &HostValue, label: &str, text: &mut String) {
         match v {
             HostValue::Function(f) => {
@@ -234,6 +237,13 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
         shape(value, name, &mut text);
         text.push('\n');
     }
+    for (name, value) in internal_globals {
+        text.push_str("internal:");
+        text.push_str(name);
+        text.push(',');
+        shape(value, name, &mut text);
+        text.push('\n');
+    }
     hex(hash(text.as_bytes()))
 }
 
@@ -241,7 +251,10 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
 pub fn bytecode_hash(program: &crate::bytecode::Program) -> String {
     let mut text = String::new();
     for p in &program.protos {
-        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.pos, p.nlocals));
+        text.push_str(&format!(
+            "{:?}|{:?}|{}|{}\n",
+            p.code, p.pos, p.nlocals, p.is_host
+        ));
     }
     text.push_str(&format!("{}", program.consts.len()));
     hex(hash(text.as_bytes()))
@@ -341,9 +354,26 @@ fn cross(c: &crate::cross::Cross) -> J {
 // ---------- capture ----------
 
 /// What a capture needs to know beyond the VM.
-pub struct Capture<'c> {
-    pub code: &'c str,
+pub(crate) struct Capture<'c> {
+    pub source: &'c crate::run::CompiledSource,
     pub active_ms: u64,
+}
+
+fn site_json(site: Option<host::SourceSite>) -> J {
+    match site {
+        None => J::Null,
+        Some((0, o)) => json!(o),
+        Some((src, o)) => json!([src, o]),
+    }
+}
+
+fn opt_site(j: &J) -> R<Option<host::SourceSite>> {
+    match j {
+        J::Null => Ok(None),
+        J::Number(n) => Ok(n.as_u64().map(|o| (0, o as u32))),
+        J::Array(_) => Ok(Some((u32_(at(j, 0)?)?, u32_(at(j, 1)?)?))),
+        _ => Err(invalid("a site is malformed.")),
+    }
 }
 
 struct Enc<'v> {
@@ -391,21 +421,38 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    let program = crate::run::compile(c.code, &mut crate::strings::Strings::fresh())
-        .map_err(|e| Refusal::Other(e.message))?;
+    let program = compile_for_snapshot(
+        c.source,
+        &vm.host.modules,
+        &mut crate::strings::Strings::fresh(),
+    )
+    .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     let metadata = vm.host.run.metadata();
+    let source_header = match c.source {
+        crate::run::CompiledSource::Single(code) => json!({
+            "code": code.as_ref(),
+            "hash": hex(hash(code.as_bytes())),
+            "bytecode": bytecode_hash(&program),
+        }),
+        crate::run::CompiledSource::Linked { entry, sources } => json!({
+            "entry": entry,
+            "sources": sources.iter().map(|s| json!({
+                "name": s.name,
+                "code": s.code,
+                "host": s.host,
+                "hash": hex(hash(s.code.as_bytes())),
+            })).collect::<Vec<_>>(),
+            "bytecode": bytecode_hash(&program),
+        }),
+    };
     let mut header = json!({
         "build": build_id(),
-        "hosts": hosts_id(&vm.host.globals),
+        "hosts": hosts_id(&vm.host.globals, &vm.host.internal_globals),
         "runId": vm.host.run.id.get().cloned(),
         "metadata": metadata.to_json(),
         "metadataData": (!well_formed(&metadata)).then(|| host_value(&metadata.to_host())),
-        "source": {
-            "code": c.code,
-            "hash": hex(hash(c.code.as_bytes())),
-            "bytecode": bytecode_hash(&program),
-        },
+        "source": source_header,
         "limits": {
             "timeoutMs": limits.timeout_ms,
             "maxOutputBytes": limits.max_output_bytes,
@@ -437,7 +484,7 @@ impl Enc<'_> {
         let vm = self.vm;
         let base = vm.snapshot_base;
         let (texts, atoms) = vm.atoms.save_from(base.bufs, base.atoms);
-        let baseline = baseline(vm, c.code)?;
+        let baseline = baseline(vm, c.source)?;
         let mut changed = Vec::new();
         for (id, o) in vm.heap.iter().enumerate().take(base.heap) {
             let now = self.obj(o)?;
@@ -554,7 +601,7 @@ impl Enc<'_> {
                 call.path.as_deref().map(texts),
                 args,
                 call.owner,
-                call.site
+                site_json(call.site)
             ]));
         }
         Ok(json!({
@@ -618,6 +665,9 @@ impl Enc<'_> {
             Kind::Bound(b) => json!(["b", val(&b.0), val(&b.1), vals(&b.2)]),
             Kind::Error(f) => match f {
                 None => json!(["e", J::Null]),
+                Some(f) if f.source != 0 => {
+                    json!(["e", [f.kind.name(), f.message, f.offset, f.host, f.source]])
+                }
                 // A host's failure keeps that it is one: its kind may be named like the language's.
                 Some(f) if f.host => json!(["e", [f.kind.name(), f.message, f.offset, true]]),
                 Some(f) => json!(["e", [f.kind.name(), f.message, f.offset]]),
@@ -821,7 +871,7 @@ impl Enc<'_> {
                 let (kind, message, suggestions) = f.parts();
                 json!([p, "fail", kind.name(), text(message), texts(suggestions)])
             }
-            Settlement::Lost(message, site) => json!([p, "lost", message, site]),
+            Settlement::Lost(message, site) => json!([p, "lost", message, site_json(*site)]),
             Settlement::Host(h) => {
                 let Settled {
                     result,
@@ -845,9 +895,18 @@ impl Enc<'_> {
                 if ok && let Some(at_label) = lost_path(&data, label) {
                     let message =
                         format!("{at_label} produced a Lost, which the program cannot hold.");
-                    return Ok(json!([p, "lost", message, site]));
+                    return Ok(json!([p, "lost", message, site_json(*site)]));
                 }
-                json!([p, "host", ok, label, owner, hooked, host_value(&data), site])
+                json!([
+                    p,
+                    "host",
+                    ok,
+                    label,
+                    owner,
+                    hooked,
+                    host_value(&data),
+                    site_json(*site)
+                ])
             }
             Settlement::Interrupted => json!([p, "interrupted"]),
         })
@@ -945,14 +1004,35 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
         .collect()
 }
 
+fn compile_for_snapshot(
+    source: &crate::run::CompiledSource,
+    modules: &[(String, crate::Module)],
+    atoms: &mut crate::strings::Strings,
+) -> R<crate::bytecode::Program> {
+    match source {
+        crate::run::CompiledSource::Single(code) => {
+            crate::run::compile(code, atoms).map_err(|e| SnapshotError::new(e.message))
+        }
+        crate::run::CompiledSource::Linked { entry, sources } => {
+            let input = crate::Sources {
+                entry: entry.clone(),
+                sources: sources.clone(),
+            };
+            crate::link::compile_linked(&input, modules, atoms)
+                .map(|(p, _)| p)
+                .map_err(|e| SnapshotError::new(e.message_lossy()))
+        }
+    }
+}
+
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
-fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
+fn baseline(vm: &Vm, source: &crate::run::CompiledSource) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(code, &mut atoms).map_err(|e| SnapshotError::new(e.message))?;
+    let program = compile_for_snapshot(source, &vm.host.modules, &mut atoms)?;
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
+        h.internal_globals.clone(),
         h.modules.clone(),
         h.translate,
         h.run.clone(),
@@ -960,7 +1040,11 @@ fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let mut fresh = Vm::new(host, *vm.limits, atoms);
     fresh.setup();
     crate::builtins::ensure_program(&mut fresh, &program);
-    host::install(&mut fresh, &program.globals);
+    host::install(
+        &mut fresh,
+        &program.globals,
+        program.sources.iter().any(|s| s.host),
+    );
     let mut enc = Enc {
         vm: &fresh,
         natives: natives(),
@@ -1880,6 +1964,10 @@ impl Dec<'_> {
                 e => Some(Box::new(Failure {
                     kind: kind_named(&string(at(e, 0)?)?)?,
                     message: string(at(e, 1)?)?,
+                    source: match e.get(4) {
+                        Some(s) => u32_(s)?,
+                        None => 0,
+                    },
                     offset: opt_u32(at(e, 2)?)?,
                     site: Default::default(),
                     host: e.get(3).is_some_and(|h| h == &J::Bool(true)),
@@ -2109,9 +2197,18 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
         .collect()
 }
 
+/// The saved program source(s) read from a snapshot header.
+pub enum RestoredSource {
+    Single(String),
+    Linked {
+        entry: String,
+        sources: Vec<crate::Source>,
+    },
+}
+
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
-    pub code: String,
+    pub source: RestoredSource,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2135,11 +2232,35 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             "This state was saved by another psychoscript build ({build}); this runtime is {expected}, so it can't resume it."
         )));
     }
-    let source = field(header, "source")?;
-    let code = string(field(source, "code")?)?;
-    if field(source, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
-        return Err(SnapshotError::new("Source main does not match its hash."));
-    }
+    let source_obj = field(header, "source")?;
+    let restored_source = if let Some(entry_val) = source_obj.get("entry") {
+        let entry = string(entry_val)?;
+        let list = field_list(source_obj, "sources")?;
+        let mut sources = Vec::with_capacity(list.len());
+        for item in list {
+            let name = string(field(item, "name")?)?;
+            let code = string(field(item, "code")?)?;
+            let host = item.get("host").and_then(J::as_bool).unwrap_or(false);
+            if field(item, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
+                return Err(SnapshotError::new(format!(
+                    "Source {name} does not match its hash."
+                )));
+            }
+            sources.push(crate::Source {
+                name,
+                code,
+                host,
+                internal: false,
+            });
+        }
+        RestoredSource::Linked { entry, sources }
+    } else {
+        let code = string(field(source_obj, "code")?)?;
+        if field(source_obj, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
+            return Err(SnapshotError::new("Source main does not match its hash."));
+        }
+        RestoredSource::Single(code)
+    };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -2147,7 +2268,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let opt = |name: &str| field(limits, name).map(J::as_u64);
     let budget = field(header, "budget")?;
     Ok(Restored {
-        code,
+        source: restored_source,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => crate::Data::from_host(&host_value_from(saved)?),
@@ -2407,7 +2528,10 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             let owner = opt_string(at(j, 4)?)?;
             let hooked = boolean(at(j, 5)?)?;
             let saved = at(j, 6)?;
-            let site = j.get(7).and_then(J::as_u64).map(|s| s as u32);
+            let site = match j.get(7) {
+                Some(s) => opt_site(s)?,
+                None => None,
+            };
             let mut v = host_value_from(saved)?;
             if hooked && let Some(owner) = &owner {
                 v = decode(vm, owner, v)?;
@@ -2416,7 +2540,10 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
         }
         Some("lost") => Settlement::Lost(
             string(at(j, 2)?)?,
-            j.get(3).and_then(J::as_u64).map(|s| s as u32),
+            match j.get(3) {
+                Some(s) => opt_site(s)?,
+                None => None,
+            },
         ),
         Some("interrupted") => Settlement::Interrupted,
         _ => return Err(invalid("a settlement is unknown.")),
@@ -2551,7 +2678,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                 .map(host_value_from)
                 .collect::<R<_>>()?,
             owner: opt_string(at(c, 6)?)?,
-            site: at(c, 7)?.as_u64().map(|s| s as u32),
+            site: opt_site(at(c, 7)?)?,
             start,
         };
         vm.host.restarts.push(restart);

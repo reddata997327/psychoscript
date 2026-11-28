@@ -38,6 +38,7 @@ import { generatorGlobals } from "./generators.js"
 import { promiseGlobal } from "./promises.js"
 import type { Interpreter } from "./interpreter.js"
 import { Invoke } from "./signals.js"
+import { inHostSource } from "./source.js"
 
 // Function.prototype.constructor exists so `fn.constructor === Function` holds; dynamic code is unsupported.
 const functionGlobal = <R>(ctx: Interpreter<R>) => {
@@ -147,7 +148,7 @@ const table: Record<string, Factory> = {
       call: (_, args, site) => {
         const specifier = args[0]
         if (typeof specifier !== "string") throw typeError("require expects a module name string.")
-        return ctx.module(specifier, site)
+        return ctx.module(specifier, site, site !== undefined && inHostSource(site))
       },
     }),
   undefined: () => undefined,

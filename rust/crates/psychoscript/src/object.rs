@@ -300,6 +300,8 @@ pub fn push_member(out: &mut String, key: &crate::HostString) {
 pub struct Failure {
     pub kind: DiagnosticKind,
     pub message: String,
+    /// Index into `Vm::sources` of the source that raised it (`0` for single-source programs).
+    pub source: u32,
     /// Source offset of the instruction that raised it, filled in when first thrown.
     pub offset: Option<u32>,
     /// The part of the raising member expression the offset is taken from when it is filled in.

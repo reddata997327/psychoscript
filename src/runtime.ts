@@ -16,11 +16,29 @@ import {
   SuspendError,
   type Suspended,
 } from "./runtime/execute.js"
-import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
+import {
+  type Globals,
+  makeSetup,
+  type Options,
+  type ProgramCode,
+  type ProgramOptions,
+  type SuspendOptions,
+} from "./runtime/options.js"
 
 export { Compiled, SuspendError }
 export type { Outcome, Result, Run, Suspended }
-export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
+export type {
+  Globals,
+  Limits,
+  ModuleSpec,
+  Options,
+  ProgramCode,
+  ProgramOptions,
+  ProgramSources,
+  SourceFile,
+  SuspendOptions,
+  Translate,
+} from "./runtime/options.js"
 
 /** How one run is stopped: aborting `signal` makes it reject with an `AbortError`. */
 export type RunOptions = {
@@ -36,15 +54,16 @@ export type Runtime = {
    * Runs a program, from its source or compiled, to its end. Rejects with an `AbortError` when `options.signal`
    * aborts.
    */
-  readonly execute: (code: string | Compiled, options?: ExecuteOptions) => Promise<Result>
+  readonly execute: (code: ProgramCode | Compiled, options?: ExecuteOptions) => Promise<Result>
   /** A program, from its source or compiled, ready to run once; nothing runs until `program.run()`. */
-  readonly program: (code: string | Compiled, options?: ProgramOptions) => Program
+  readonly program: (code: ProgramCode | Compiled, options?: ProgramOptions) => Program
   /**
-   * Parses and compiles a program once, for `program` and `execute` to run many times without doing it again; or the
-   * diagnostic a run of it would fail with first (an empty program, a syntax error).
+   * Parses and compiles a program once (a single source or linked named sources), for `program` and `execute` to run
+   * many times without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
+   * error, an unknown specifier, or a cycle).
    */
   readonly compile: (
-    code: string,
+    code: ProgramCode,
   ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -74,15 +93,17 @@ export type Program = {
  * Creates a runtime whose programs reach the host globals `options.globals` makes for each run. Throws a `RangeError`
  * for invalid limits.
  */
-export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime => {
+export const make = <const G extends Globals = {}, const I extends Globals = {}>(
+  options: Options<G, I> = {},
+): Runtime => {
   const setup = makeSetup<never>(options)
-  const start = (code: string | Compiled, programOptions?: ProgramOptions) =>
+  const start = (code: ProgramCode | Compiled, programOptions?: ProgramOptions) =>
     makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
   return {
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),
     program: (code, programOptions) => wrap(start(code, programOptions)),
-    compile: compileProgram,
+    compile: (code) => compileProgram(code, setup.modules),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
   }
 }

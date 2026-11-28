@@ -318,6 +318,16 @@ async function $vmResult(value) {
   while (!step.done) step = walk.next(await step.value)
   return $JsonFinish(true, step.value, null, undefined)
 }
+
+async function $vmRunModules(bodies, modules) {
+  let i = 0
+  while (i < bodies.length - 1) {
+    await $Call(bodies[i], undefined, modules)
+    $SealModule(modules[i])
+    i++
+  }
+  return await $Call(bodies[i], undefined, modules)
+}
 `
 
 let compiledInternal: ReturnType<typeof builtinCodes> | undefined
@@ -343,6 +353,20 @@ export const registerVmIntrinsics = (map: Map<string, unknown>, vm: Vm): void =>
     map.set(name, new VmIntrinsic(name, fn))
   }
 
+  add("$SealModule", ([ns]) => {
+    if (ns instanceof Obj) {
+      for (const slot of ns.props.values()) {
+        if ("value" in slot) {
+          slot.writable = false
+          slot.configurable = false
+        } else {
+          slot.configurable = false
+        }
+      }
+      ns.extensible = false
+    }
+    return undefined
+  })
   add("$IsObj", ([v]) => v instanceof Obj)
   add("$IsDataObj", ([v]) => v instanceof Obj && !isOpaque(v))
   add("$IsDate", ([v]) => v instanceof DateObj)

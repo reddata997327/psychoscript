@@ -11,13 +11,20 @@ export type NodeId = { readonly source: string; readonly index: number }
 export class Source {
   private tree: Program | (() => Program)
   private numbered: ReadonlyArray<AstNode> | undefined
+  /** The module name shown in diagnostics and stack traces; undefined for a single-source program (`<program>`). */
+  readonly moduleName: string | undefined
+  /** Whether this source belongs to the host: errors inside it locate at the nearest non-host frame. */
+  readonly host: boolean
 
   constructor(
     readonly id: string,
     readonly code: string,
     program: Program | (() => Program),
+    options?: { readonly moduleName?: string | undefined; readonly host?: boolean | undefined },
   ) {
     this.tree = program
+    this.moduleName = options?.moduleName
+    this.host = options?.host ?? false
     if (typeof program !== "function") this.numbered = numberNodes(program, this)
   }
 
@@ -72,3 +79,6 @@ const numberNodes = (root: AstNode, source: Source): Array<AstNode> => {
 
 /** Whether `node` is the prelude's: it is parsed without locations, so a failure there is located at the program's call. */
 export const inPrelude = (node: AstNode): boolean => node.loc === undefined || node.loc === null
+
+/** Whether `node` belongs to a host-marked source. */
+export const inHostSource = (node: AstNode): boolean => sourceOf(node)?.host === true

@@ -39,12 +39,15 @@ export type Header = {
    */
   readonly hosts: string
   readonly runId: string
+  /** Entry module name when saved from a linked-module program. */
+  readonly entry?: string
   /** The program texts, re-parsed and recompiled on restore, and checked against their hashes and bytecode hashes. */
   readonly sources: ReadonlyArray<{
     readonly id: string
     readonly code: string
     readonly hash: string
     readonly bytecode: string
+    readonly host?: boolean
   }>
   readonly limits: {
     readonly timeoutMs: number | null
@@ -102,13 +105,17 @@ export const validate = (saved: unknown): Snapshot => {
     build: string(header.build, "the build"),
     hosts: string(header.hosts, "the host globals"),
     runId: string(header.runId, "the run id"),
+    ...(header.entry !== undefined ? { entry: string(header.entry, "the entry module") } : {}),
     sources: array(header.sources, "the sources").map((item) => {
       const source = object(item, "a source")
+      const host = source.host
+      if (host !== undefined && typeof host !== "boolean") fail("a source host flag is not a boolean.")
       return {
         id: string(source.id, "a source id"),
         code: string(source.code, "a source"),
         hash: string(source.hash, "a source hash"),
         bytecode: string(source.bytecode, "a bytecode hash"),
+        ...(host ? { host: true } : {}),
       }
     }),
     limits: {
