@@ -68,6 +68,7 @@ Only Rust has:
 - The program's own lines: [`Runtime::program_lines`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs); an error raised in the host's code around them (a prelude), or by a host function called from there, is located at the nearest frame of the program, as is [`Call::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs).
 - Always-on typed arrays: `ArrayBuffer`, `Uint16Array`, `Uint32Array`, `Int32Array`, `Float32Array`, `Float64Array`, as [`HostValue::TypedArray`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs): lent without a copy to sync host functions, copied for async and durable ones.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
+- Optional `intl` feature (on by default): gates the ICU4X crates (`icu_calendar`, `icu_collator`, `icu_datetime`, `icu_decimal`, `fixed_decimal`, `icu_locale_core`, `icu_time`, `writeable`). Building with `default-features = false` drops the ICU4X code and compiled CLDR data; `Date`/`Number`/`BigInt` `toLocale*String` then ignore locale and options and format as `en-US`, and `String.prototype.localeCompare` compares UTF-16 code units.
 
 Only TypeScript has:
 
@@ -90,7 +91,9 @@ Run from `rust/`, after `bun install` at the repository root:
 ```sh
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p psychoscript --no-default-features --all-targets -- -D warnings
 cargo test --locked --workspace                                         # includes every conformance recording
+cargo test --locked -p psychoscript --no-default-features               # without ICU4X (en-US / code-unit fallback)
                                             # on a Mac: --features psychoscript-gpu/metal (its GPU tests, else Vulkan)
 PSYCHOSCRIPT_ROUNDTRIP=1 cargo test --locked -p psychoscript-bench --test conformance
 bash test262/run.sh                                                     # test262, both ways

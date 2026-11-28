@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use super::arg;
+#[cfg(feature = "intl")]
 use super::date_locale;
 use super::fuel::Conversions;
 use crate::object::*;
@@ -855,6 +856,7 @@ fn to_utc_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 // The locale forms match the reference's `Intl.DateTimeFormat`, through ICU4X (see `date_locale`). The locale list and
 // options are read through their getters and converted (strings, `hour12` to a boolean, `fractionalSecondDigits` to a
 // number), as the reference hands them to the host; `null` fails as it does there.
+#[cfg(feature = "intl")]
 fn to_locale(vm: &mut Vm, this: Value, args: &[Value], kind: date_locale::Kind, name: &str) -> Res {
     let (_, t) = this_date(vm, &this, name)?;
     let locales = arg(args, 0);
@@ -867,6 +869,7 @@ fn to_locale(vm: &mut Vm, this: Value, args: &[Value], kind: date_locale::Kind, 
     c.finish(vm, r)
 }
 
+#[cfg(feature = "intl")]
 fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     to_locale(
         vm,
@@ -877,6 +880,7 @@ fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     )
 }
 
+#[cfg(feature = "intl")]
 fn to_locale_date_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     to_locale(
         vm,
@@ -887,6 +891,7 @@ fn to_locale_date_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res
     )
 }
 
+#[cfg(feature = "intl")]
 fn to_locale_time_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     to_locale(
         vm,
@@ -897,8 +902,45 @@ fn to_locale_time_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res
     )
 }
 
+#[cfg(not(feature = "intl"))]
+fn locale_date(t: f64) -> String {
+    let f = fields(local_time(t));
+    // The year of its era, as `en-US` shows one before year 1.
+    let year = if f.year > 0 { f.year } else { 1 - f.year };
+    format!("{}/{}/{year}", f.month + 1, f.date)
+}
+
+#[cfg(not(feature = "intl"))]
+fn locale_time(t: f64) -> String {
+    let f = fields(local_time(t));
+    let h = match f.hours % 12 {
+        0 => 12,
+        h => h,
+    };
+    let ampm = if f.hours < 12 { "AM" } else { "PM" };
+    format!("{h}:{:02}:{:02} {ampm}", f.minutes, f.seconds)
+}
+
+#[cfg(not(feature = "intl"))]
+fn to_locale_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    format_with(vm, &this, "toLocaleString", |t| {
+        format!("{}, {}", locale_date(t), locale_time(t))
+    })
+}
+
+#[cfg(not(feature = "intl"))]
+fn to_locale_date_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    format_with(vm, &this, "toLocaleDateString", locale_date)
+}
+
+#[cfg(not(feature = "intl"))]
+fn to_locale_time_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    format_with(vm, &this, "toLocaleTimeString", locale_time)
+}
+
 /// The options `Intl.DateTimeFormat` reads, in the reference's order; `hour12` reads `Boolean` (truthiness), the
 /// others are handed over for their ToString, and `fractionalSecondDigits` for ToNumber.
+#[cfg(feature = "intl")]
 const DATE_TIME_OPTIONS: [&str; 20] = [
     "localeMatcher",
     "calendar",
@@ -923,6 +965,7 @@ const DATE_TIME_OPTIONS: [&str; 20] = [
 ];
 
 /// The locale tags as text, and the options present as primitives with their position in the option names.
+#[cfg(feature = "intl")]
 pub(crate) type LocaleArgs = (Vec<String>, Vec<(usize, Value)>);
 
 /// The reference's `formatLocale` read of a `toLocale*String` call's arguments: the locale tags (a real array's items,
@@ -930,6 +973,7 @@ pub(crate) type LocaleArgs = (Vec<String>, Vec<(usize, Value)>);
 /// through its getters; `boolean` names the option read as `Boolean(value)`. The tags and options are then one list of
 /// conversions (strings, and the number hint where `numeric` says), as the reference hands them to the host: the tags
 /// come back as text, the options as primitives, with their position in `names`.
+#[cfg(feature = "intl")]
 pub(crate) fn read_locale_args(
     vm: &mut Vm,
     c: &mut Conversions,
@@ -1018,6 +1062,7 @@ pub(crate) fn read_locale_args(
     Ok((texts, opted))
 }
 
+#[cfg(feature = "intl")]
 fn locale_read(
     vm: &mut Vm,
     c: &mut Conversions,

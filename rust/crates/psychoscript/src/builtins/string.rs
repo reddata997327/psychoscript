@@ -1174,6 +1174,7 @@ fn s_to_string(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[], |_, _, s, _| Ok(Value::Str(s)))
 }
 
+#[cfg(feature = "intl")]
 fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     use icu_collator::options::{CollatorOptions, Strength};
     use icu_collator::{Collator, CollatorBorrowed};
@@ -1209,10 +1210,24 @@ fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
     })
 }
 
+/// Without `intl`: UTF-16 code unit order, whatever the locales and options.
+#[cfg(not(feature = "intl"))]
+fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    simple(vm, callee, this, args, &[Hint::String], |vm, _, s, args| {
+        let o = arg_str(vm, "localeCompare", args, 0)?;
+        Ok(Value::Num(match vm.atoms.sref(s).cmp16(vm.atoms.sref(o)) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        }))
+    })
+}
+
 /// Collates strings with lone surrogates as the reference's ICU does, where each weighs like an unassigned code
 /// point of its own value: above every assigned character, below private use and U+FFFD. ICU4X weighs them as
 /// U+FFFD, so they stand in as U+D7FF, the unassigned code point just below them, and strings equal at the primary
 /// level then order by their lone surrogates, which ICU tells apart at that level.
+#[cfg(feature = "intl")]
 fn compare_lone(
     full: &icu_collator::CollatorBorrowed,
     primary: &icu_collator::CollatorBorrowed,
@@ -1476,15 +1491,54 @@ fn n_value_of(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     Ok(Value::Num(this_num(vm, &this, "valueOf")?))
 }
 
+#[cfg(not(feature = "intl"))]
+pub(super) fn group_en_us(s: &str) -> String {
+    let (sign, rest) = s.strip_prefix('-').map_or(("", s), |r| ("-", r));
+    let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    if int.len() <= 3 {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + int.len() / 3);
+    out.push_str(sign);
+    for (i, b) in int.bytes().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
 // Through ICU4X, as the reference's host `Intl.NumberFormat` (see `number_locale`).
 fn n_to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let x = this_num(vm, &this, "toLocaleString")?;
-    super::number_locale::to_locale_string(
-        vm,
-        super::number_locale::Input::Number(x),
-        args,
-        "Number.prototype.toLocaleString",
-    )
+    #[cfg(feature = "intl")]
+    {
+        super::number_locale::to_locale_string(
+            vm,
+            super::number_locale::Input::Number(x),
+            args,
+            "Number.prototype.toLocaleString",
+        )
+    }
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        let out = if x.is_nan() {
+            "NaN".into()
+        } else if x.is_infinite() {
+            if x.is_sign_negative() { "-∞" } else { "∞" }.into()
+        } else {
+            // At most three fraction digits, as `en-US` formats by default; an exact tie rounds to even.
+            let fixed = format!("{x:.3}");
+            group_en_us(fixed.trim_end_matches('0').trim_end_matches('.'))
+        };
+        Ok(vm.string_val(out))
+    }
 }
 
 // ---------- Math ----------
@@ -1745,6 +1799,7 @@ fn m_random(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
 }
 
 // The options the host's Intl.Collator reads, in its order; the boolean ones take an object as true.
+#[cfg(feature = "intl")]
 const COLLATOR_OPTIONS: [&str; 7] = [
     "usage",
     "localeMatcher",
@@ -1758,6 +1813,7 @@ const COLLATOR_OPTIONS: [&str; 7] = [
 /// `localeCompare` with locales or options, as the reference hands them to the host's Intl.Collator: the locale list
 /// and the options are read through their getters, objects among them converted to strings, then the collator is
 /// made from them; what it refuses fails as the host's message, named for `String.localeCompare`.
+#[cfg(feature = "intl")]
 fn locale_compare_with(
     vm: &mut Vm,
     c: &mut Conversions,
@@ -1829,6 +1885,7 @@ fn locale_compare_with(
 }
 
 /// Makes the host's collator from its locale tags and options, and compares.
+#[cfg(feature = "intl")]
 fn collate(
     vm: &mut Vm,
     tags: &[Value],

@@ -712,12 +712,20 @@ fn this_big(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
 fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_big(vm, &this, "toLocaleString")?;
     let digits = vm.big_text(id);
-    super::number_locale::to_locale_string(
-        vm,
-        super::number_locale::Input::BigInt(digits),
-        args,
-        "BigInt.prototype.toLocaleString",
-    )
+    #[cfg(feature = "intl")]
+    {
+        super::number_locale::to_locale_string(
+            vm,
+            super::number_locale::Input::BigInt(digits),
+            args,
+            "BigInt.prototype.toLocaleString",
+        )
+    }
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        Ok(vm.string_val(super::string::group_en_us(&digits)))
+    }
 }
 
 fn to_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {

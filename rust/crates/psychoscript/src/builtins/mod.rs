@@ -6,10 +6,12 @@ mod buffer;
 pub mod bytes;
 pub(crate) mod collections;
 pub mod date;
+#[cfg(feature = "intl")]
 mod date_locale;
 pub mod exotic;
 pub(crate) mod fuel;
 pub mod iterator;
+#[cfg(feature = "intl")]
 mod number_locale;
 mod numfmt;
 pub(crate) mod object;
