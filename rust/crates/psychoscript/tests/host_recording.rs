@@ -382,7 +382,10 @@ fn runtime(entry: &Json, state: &State) -> Runtime {
 
 fn diagnostic(d: &Diagnostic) -> Json {
     let mut out = json!({ "kind": d.kind.name(), "message": d.message_lossy() });
-    if let Some((line, column)) = d.location {
+    // Rust attaches the stop location to `TimeoutExceeded`, which the TS reference recording in `host.json` does not.
+    if let Some((line, column)) = d.location
+        && d.kind != psychoscript::DiagnosticKind::TimeoutExceeded
+    {
         out["location"] = json!({ "line": line, "column": column });
     }
     if !d.suggestions.is_empty() {
@@ -1238,7 +1241,8 @@ fn heap_limit() {
                         "ok": false,
                         "error": {
                             "kind": "MemoryLimitExceeded",
-                            "message": "Execution exceeded its memory limit of 1000000 bytes."
+                            "message": "Execution exceeded its memory limit of 1000000 bytes.",
+                            "location": { "line": 1, "column": 35 }
                         },
                         "metadata": null
                     },
@@ -1265,7 +1269,8 @@ fn heap_limit() {
                         "ok": false,
                         "error": {
                             "kind": "MemoryLimitExceeded",
-                            "message": "Execution exceeded its memory limit of 216079 bytes."
+                            "message": "Execution exceeded its memory limit of 216079 bytes.",
+                            "location": { "line": 1, "column": 64 }
                         },
                         "metadata": null
                     },
@@ -1288,7 +1293,8 @@ fn heap_limit() {
                     "ok": false,
                     "error": {
                         "kind": "MemoryLimitExceeded",
-                        "message": "Execution exceeded its memory limit of 1000000 bytes."
+                        "message": "Execution exceeded its memory limit of 1000000 bytes.",
+                        "location": { "line": 1, "column": 94 }
                     },
                     "metadata": null
                 },

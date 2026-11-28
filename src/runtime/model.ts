@@ -47,6 +47,7 @@ export class Throw {
  */
 export class PendingThrow {
   node?: AstNode
+  trace?: string
   value?: ErrorObj
 
   constructor(

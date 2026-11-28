@@ -343,7 +343,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   },
   { name: "Resolving", ctor: Resolving, fields: ["done", "scheduler", "promise", "site"] },
   { name: "Throw", ctor: Throw, fields: ["value"] },
-  { name: "PendingThrow", ctor: PendingThrow, fields: ["type", "message", "kind", "suggestions", "node", "value"] },
+  { name: "PendingThrow", ctor: PendingThrow, fields: ["type", "message", "kind", "suggestions", "node", "trace", "value"] },
   { name: "Convert", ctor: Convert, fields: ["hints", "values", "ordinal", "coerce"] },
   { name: "Prefetch", ctor: Prefetch, fields: ["reads"] },
   { name: "Invoke", ctor: Invoke, fields: ["callable", "thisValue", "args", "site"] },

@@ -55,6 +55,7 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
                 message: i.to_string().into(),
                 location: None,
                 suggestions: Vec::new(),
+                stack: None,
             }),
             warnings: Vec::new(),
             logs: Vec::new(),

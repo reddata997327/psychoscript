@@ -156,10 +156,20 @@ return outer().stack.split("\\n")`),
     ).toEqual(["Error: boom", "    at inner (<program>:1:27)", "    at outer (<program>:2:21)", "    at <program>:3:8"])
   })
 
-  test("a built-in failure has its location, and a message-less error just its name", async () => {
+  test("a built-in failure has its callers' frames, and a message-less error just its name", async () => {
     expect(await value(`try { null.x } catch (e) { return [e.stack, new RangeError().stack] }`)).toEqual([
       "TypeError: Cannot read properties of null (reading 'x').\n    at <program>:1:7",
       "RangeError\n    at <program>:1:45",
+    ])
+    expect(
+      await value(`function inner() { return null.x }
+function outer() { return inner() }
+try { outer() } catch (e) { return e.stack.split("\\n") }`),
+    ).toEqual([
+      "TypeError: Cannot read properties of null (reading 'x').",
+      "    at inner (<program>:1:27)",
+      "    at outer (<program>:2:27)",
+      "    at <program>:3:7",
     ])
   })
 

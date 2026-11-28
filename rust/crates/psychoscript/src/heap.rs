@@ -162,7 +162,7 @@ impl Vm {
             return;
         }
         let message = format!("Execution exceeded its memory limit of {} bytes.", m.limit);
-        self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
+        self.set_fatal(DiagnosticKind::MemoryLimitExceeded, message);
         self.stop_soon();
     }
 }

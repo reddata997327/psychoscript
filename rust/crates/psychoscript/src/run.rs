@@ -100,6 +100,7 @@ fn compile_diagnostic(code: &str, e: CompileError) -> Diagnostic {
         message: message.into(),
         location,
         suggestions: Vec::new(),
+        stack: None,
     }
 }
 
@@ -149,6 +150,7 @@ fn internal_error() -> Outcome {
         message: "Internal interpreter error.".into(),
         location: None,
         suggestions: Vec::new(),
+        stack: None,
     })
 }
 
@@ -301,7 +303,7 @@ pub fn finish(r: Running) -> Outcome {
         vm.heap_final();
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
-        (Some((kind, message)), _) => Err(diagnostic(kind, message)),
+        (Some(f), _) => Err(fatal_diagnostic(&f, code)),
         (None, Some(Ok(v))) => match vm.result_json.take() {
             Some(j) => Ok(Data::from_run_json(j)),
             None => match convert::to_json(vm, &v) {
@@ -316,7 +318,7 @@ pub fn finish(r: Running) -> Outcome {
         )),
     };
     let result = match (vm.fatal.clone(), result) {
-        (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
+        (Some(f), Ok(_)) => Err(fatal_diagnostic(&f, code)),
         (_, r) => r,
     };
     let warnings = if result.is_ok() {
@@ -391,6 +393,21 @@ fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
         message: HostString::from_run_text(&message),
         location: None,
         suggestions: Vec::new(),
+        stack: None,
+    }
+}
+
+/// A diagnostic for an uncatchable stop (timeout, slice, heap cap, or interruption).
+fn fatal_diagnostic(f: &crate::vm::Fatal, code: &str) -> Diagnostic {
+    Diagnostic {
+        kind: f.kind.clone(),
+        message: HostString::from_run_text(&f.message),
+        location: f.offset.map(|o| line_col(code, o)),
+        suggestions: Vec::new(),
+        stack: f
+            .stack
+            .as_deref()
+            .map(|s| Box::new(HostString::from_run_text(s))),
     }
 }
 
@@ -402,12 +419,37 @@ fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
 /// The diagnostic for an uncaught value, its message after `prefix`.
 fn diagnose_with(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic {
     let (kind, message, location, suggestions) = diagnose_text(vm, e, code);
+    let stack = error_stack(vm, e).map(Box::new);
     Diagnostic {
         kind,
         message: HostString::from_run_text(&format!("{prefix}{message}")),
         location,
         suggestions,
+        stack,
     }
+}
+
+/// The `    at ...` lines of an uncaught `Error`'s `stack`, when it has any.
+fn error_stack(vm: &mut Vm, e: &Value) -> Option<HostString> {
+    let Value::Obj(id) = *e else { return None };
+    if !matches!(vm.heap[id as usize].kind, Kind::Error(_)) {
+        return None;
+    }
+    let sk = vm.names.stack;
+    let i = vm.heap[id as usize].props.find(sk)?;
+    let p = &vm.heap[id as usize].props.items[i];
+    let Value::Str(s) = p.value() else {
+        return None;
+    };
+    let raw = vm.text(s);
+    let text = if p.flags & crate::object::PENDING_STACK != 0 {
+        raw.trim_start_matches('\n')
+    } else if let Some(at) = raw.find("\n    at ") {
+        &raw[at + 1..]
+    } else {
+        ""
+    };
+    (!text.is_empty()).then(|| HostString::from_run_text(text))
 }
 
 /// An uncaught value's kind, message as a run's text, location and suggestions.
@@ -481,6 +523,31 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
     let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col = before[line_start..].encode_utf16().count() as u32 + 1;
     (line, col)
+}
+
+/// `line_col` of each of `offsets`, in one pass over the source.
+pub(crate) fn line_cols(code: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|&i| offsets[i]);
+    let mut out = vec![(1, 1); offsets.len()];
+    let (mut at, mut line, mut line_start) = (0, 1, 0);
+    for i in order {
+        let offset = (offsets[i] as usize).min(code.len());
+        let Some(part) = code.get(at..offset) else {
+            out[i] = line_col(code, offsets[i]);
+            continue;
+        };
+        line += part.matches('\n').count() as u32;
+        if let Some(newline) = part.rfind('\n') {
+            line_start = at + newline + 1;
+        }
+        at = offset;
+        out[i] = (
+            line,
+            code[line_start..offset].encode_utf16().count() as u32 + 1,
+        );
+    }
+    out
 }
 
 /// Keeps the result and logs within `max_output_bytes`, the way the reference does.

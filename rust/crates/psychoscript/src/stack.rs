@@ -10,13 +10,29 @@ use crate::vm::{FrameKind, Vm};
 /// How many frames a `stack` shows, as V8's `Error.stackTraceLimit`.
 const STACK_LIMIT: usize = 10;
 
+/// A `stack` line at a line and column.
+fn stack_text((line, column): (u32, u32), name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("\n    at {n} (<program>:{line}:{column})"),
+        None => format!("\n    at <program>:{line}:{column}"),
+    }
+}
+
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
     /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out.
     pub(crate) fn stack_trace(&mut self) -> String {
-        let mut trace = String::new();
-        let mut shown = 0;
+        self.stack_trace_at(None)
+    }
+
+    /// Like [`Self::stack_trace`], overriding the innermost shown frame's source offset with `top_offset` (preserving
+    /// sub-expression precision such as a member read's target, or `Runtime::program_lines` redirection). When no
+    /// program frame is on the stack, falls back to a single line at `top_offset`.
+    pub(crate) fn stack_trace_at(&mut self, top_offset: Option<u32>) -> String {
+        let mut sites: Vec<(u32, Option<String>)> = Vec::new();
+        let only_program = self.program.is_some() && top_offset.is_some_and(|o| self.in_program(o));
         for i in (0..self.frames.len()).rev() {
+            let shown = sites.len();
             if shown == STACK_LIMIT {
                 break;
             }
@@ -24,8 +40,16 @@ impl Vm {
             if matches!(f.kind, FrameKind::Native(..)) {
                 continue;
             }
-            let Some(offset) = f.func.pos.get(f.pc.saturating_sub(1)).copied() else {
+            let Some(frame_offset) = f.func.pos.get(f.pc.saturating_sub(1)).copied() else {
                 continue;
+            };
+            if only_program && shown == 0 && !self.in_program(frame_offset) {
+                continue;
+            }
+            let offset = if shown == 0 {
+                top_offset.unwrap_or(frame_offset)
+            } else {
+                frame_offset
             };
             let name = if f.func.is_program {
                 None
@@ -47,19 +71,27 @@ impl Vm {
                     name
                 })
             };
-            trace.push_str(&self.stack_line(offset, name.as_deref()));
-            shown += 1;
+            sites.push((offset, name));
         }
-        trace
+        if sites.is_empty()
+            && let Some(o) = top_offset
+        {
+            sites.push((o, None));
+        }
+        // The lines of every frame in one pass over the source: a failure the program catches is located as cheaply
+        // with its callers as it was without them.
+        let offsets: Vec<u32> = sites.iter().map(|s| s.0).collect();
+        let at = crate::run::line_cols(&self.code, &offsets);
+        sites
+            .iter()
+            .zip(at)
+            .map(|((_, name), at)| stack_text(at, name.as_deref()))
+            .collect()
     }
 
     /// One `stack` line for a site of the program: `at name (<program>:line:col)`, or `at <program>:line:col`.
     pub(crate) fn stack_line(&self, offset: u32, name: Option<&str>) -> String {
-        let (line, column) = crate::run::line_col(&self.code, offset);
-        match name {
-            Some(n) => format!("\n    at {n} (<program>:{line}:{column})"),
-            None => format!("\n    at <program>:{line}:{column}"),
-        }
+        stack_text(crate::run::line_col(&self.code, offset), name)
     }
 
     /// Gives the new error `id` its `stack`, its lines `trace`, after the properties it has so far.
@@ -105,7 +137,8 @@ impl Vm {
         self.heap[id as usize].props.items[i].set_value(text);
     }
 
-    /// Points the lines of a failure's `stack` not read yet at the site `offset` it failed at, once it has one.
+    /// Points the lines of a failure's `stack` not read yet at the site `offset` it failed at and its callers, once
+    /// it has one.
     pub(crate) fn locate_stack(&mut self, id: Id, offset: u32) {
         let sk = self.names.stack;
         let Some(i) = self.heap[id as usize].props.find(sk) else {
@@ -117,8 +150,8 @@ impl Vm {
         {
             return;
         }
-        let line = self.stack_line(offset, None);
-        let text = self.string_val(line);
+        let trace = self.stack_trace_at(Some(offset));
+        let text = self.string_val(trace);
         self.heap[id as usize].props.items[i].set_value(text);
     }
 

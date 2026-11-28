@@ -108,6 +108,8 @@ pub struct Diagnostic {
     pub location: Option<(u32, u32)>,
     /// What the model could do about it, as a host failure gives them.
     pub suggestions: Vec<crate::HostString>,
+    /// Call frames where the failure or budget stop occurred (V8-style `    at ...` lines), when available.
+    pub stack: Option<Box<crate::HostString>>,
 }
 
 impl Diagnostic {
@@ -122,6 +124,13 @@ impl Diagnostic {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// The call frames as a Rust `String`, with U+FFFD for each unpaired surrogate, when known.
+    pub fn stack_lossy(&self) -> Option<String> {
+        self.stack
+            .as_ref()
+            .map(|s| s.to_string_lossy().into_owned())
     }
 }
 

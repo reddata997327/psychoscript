@@ -109,13 +109,16 @@ export const normalizeError = (error: unknown): Diagnostic => {
  * Gives a failure the source location of the expression that raised it, keeping the first one attached. Host errors
  * that escape a built-in become the equivalent program error here.
  */
-export const locate = (error: unknown, node?: AstNode): unknown => {
+export const locate = (error: unknown, node?: AstNode, trace?: () => string): unknown => {
   if (error instanceof PendingThrow) {
     if ((error.node === undefined || inPrelude(error.node)) && node) error.node = node
+    if (error.trace === undefined && trace) error.trace = trace()
     return error
   }
   if (error instanceof Error && !(error instanceof HostFailure)) {
-    return new PendingThrow(errorType(error), errorMessage(error), node)
+    const pending = new PendingThrow(errorType(error), errorMessage(error), node)
+    if (trace) pending.trace = trace()
+    return pending
   }
   return error
 }
@@ -130,11 +133,8 @@ export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstN
   if (thrown instanceof PendingThrow) {
     if (thrown.value === undefined) {
       const node = thrown.node
-      thrown.value = createErrorValue(
-        builtins[thrown.type],
-        thrown.message,
-        node?.loc && !inPrelude(node) ? stackFrame(node) : "",
-      )
+      const trace = thrown.trace ?? (node?.loc && !inPrelude(node) ? stackFrame(node) : "")
+      thrown.value = createErrorValue(builtins[thrown.type], thrown.message, trace)
       thrown.value.failure = thrown
     }
     return thrown.value
