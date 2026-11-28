@@ -177,13 +177,27 @@ impl ProgramOptions {
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 
 /// What a runtime shares with every run it starts.
-#[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct Setup {
-    pub globals: Option<Box<GlobalsFn>>,
+    pub globals: Option<Arc<GlobalsFn>>,
     pub modules: Arc<[(String, String)]>,
     pub limits: Limits,
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
+    pub offload: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            globals: None,
+            modules: Arc::from([]),
+            limits: Limits::default(),
+            translate: Translate::default(),
+            program_lines: None,
+            offload: true,
+        }
+    }
 }
 
 impl Setup {
@@ -196,10 +210,11 @@ impl Setup {
     }
 }
 
-/// A reusable confined runtime over host globals: each run of a program is independent.
-#[derive(Default)]
+/// A reusable confined runtime over host globals: each run of a program is independent. Cheap to clone, and shared
+/// across threads.
+#[derive(Clone, Default)]
 pub struct Runtime {
-    setup: Setup,
+    setup: Arc<Setup>,
 }
 
 impl Runtime {
@@ -219,7 +234,7 @@ impl Runtime {
         K: Into<String>,
         V: Into<HostValue>,
     {
-        self.setup.globals = Some(Box::new(move |run| {
+        Arc::make_mut(&mut self.setup).globals = Some(Arc::new(move |run| {
             globals(run)
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
@@ -233,7 +248,7 @@ impl Runtime {
         mut self,
         modules: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.setup.modules = modules
+        Arc::make_mut(&mut self.setup).modules = modules
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect::<Vec<_>>()
@@ -263,13 +278,13 @@ impl Runtime {
             "maxValueDepth must be an integer from 1 to {}.",
             crate::MAX_VALUE_DEPTH_LIMIT
         );
-        self.setup.limits = limits;
+        Arc::make_mut(&mut self.setup).limits = limits;
         self
     }
 
     /// How host calls' arguments carry functions and promises; see [`Translate`].
     pub fn translate(mut self, translate: Translate) -> Self {
-        self.setup.translate = translate;
+        Arc::make_mut(&mut self.setup).translate = translate;
         self
     }
 
@@ -279,7 +294,16 @@ impl Runtime {
     /// as the call was made), when there is one; so is [`Call::location`](crate::Call::location). Without it every
     /// line is the program's.
     pub fn program_lines(mut self, first: u32, last: u32) -> Self {
-        self.setup.program_lines = Some((first, last));
+        Arc::make_mut(&mut self.setup).program_lines = Some((first, last));
+        self
+    }
+
+    /// Whether a run driven as a future ([`Runtime::execute_async`], [`Program::run_async`],
+    /// [`Program::run_resumable_async`]) moves stretches of compute past 1 ms to a worker thread (`true` by default;
+    /// on wasm32, yields to its executor). Set to `false` to keep the run on the thread that polls it, so its CPU time
+    /// counts on that thread and no worker thread is started.
+    pub fn offload(mut self, offload: bool) -> Self {
+        Arc::make_mut(&mut self.setup).offload = offload;
         self
     }
 
@@ -305,8 +329,8 @@ impl Runtime {
     }
 
     /// A program, from its source or [compiled](Runtime::compile), ready to run once; nothing runs until
-    /// [`Program::run`] or [`Program::run_async`].
-    pub fn program<'c>(&self, code: impl Into<Code<'c>>, options: &ProgramOptions) -> Program<'_> {
+    /// [`Program::run`] or [`Program::run_async`]. Holds a clone of this runtime, so it is `'static`.
+    pub fn program<'c>(&self, code: impl Into<Code<'c>>, options: &ProgramOptions) -> Program {
         Program::new(self, code.into(), options)
     }
 
@@ -321,12 +345,12 @@ impl Runtime {
     /// are made again for the run with its saved id and metadata. Fails with a [`SnapshotError`] when the state was
     /// saved by another build, with other host globals, from a source that no longer compiles the same, or is
     /// malformed or changed since it was saved.
-    pub fn resume(&self, state: &Snapshot) -> Result<Program<'_>, SnapshotError> {
+    pub fn resume(&self, state: &Snapshot) -> Result<Program, SnapshotError> {
         Program::resume(self, state)
     }
 
     /// [`Runtime::resume`] from [`to_bytes`](crate::to_bytes).
-    pub fn resume_bytes(&self, bytes: &[u8]) -> Result<Program<'_>, SnapshotError> {
+    pub fn resume_bytes(&self, bytes: &[u8]) -> Result<Program, SnapshotError> {
         let state = from_bytes(bytes)?;
         Program::resume(self, &state)
     }
@@ -335,3 +359,9 @@ impl Runtime {
         &self.setup
     }
 }
+
+// A runtime is shared across threads and cheap to clone.
+const _: () = {
+    const fn shared<T: Clone + Send + Sync + 'static>() {}
+    shared::<Runtime>()
+};
