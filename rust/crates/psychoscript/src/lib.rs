@@ -72,6 +72,8 @@ pub use serde_json::Value as Json;
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 
+pub use builtins::regexp::DEFAULT_MAX_REGEX_PATTERN_LENGTH;
+
 /// The names bound in every program before its host globals, the reference's `globalNames`.
 pub fn global_names() -> &'static [&'static str] {
     host::GLOBAL_NAMES

@@ -11,11 +11,14 @@ use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
 use crate::strings::StrId;
 use crate::value::{Id, Value, to_integer};
 use crate::vm::{Res, Vm};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 pub struct RegExpData {
     pub source: String,
     pub flags: String,
-    pub regex: regress::Regex,
+    /// Shared, so that a search can hold it while its time check borrows the run (see `find`).
+    pub regex: Arc<regress::Regex>,
     pub last_index: f64,
 }
 
@@ -39,10 +42,97 @@ const ESCAPE_HINT: &str = "To match special characters like ( ) [ ] { } + * ? . 
 pub enum CompileError {
     Flags,
     Pattern(String),
+    /// The run's time limits ended it during the compile (`compile_in`); `Vm::check_time` recorded why.
+    Stopped,
+    /// The pattern is longer than the run lets one be, which is this many code units (`compile_in`).
+    TooLong(usize),
+}
+
+/// The longest pattern a run with a time limit compiles when
+/// [`Limits::max_regex_pattern_length`](crate::Limits::max_regex_pattern_length) is `None`: 64 KiB of UTF-16 code
+/// units. What follows a pattern's parse can't be interrupted, and takes 26 ms at this length.
+pub const DEFAULT_MAX_REGEX_PATTERN_LENGTH: usize = 64 * 1024;
+
+type Compiled = Result<(Arc<regress::Regex>, String), CompileError>;
+
+/// The code points the parser reads between two looks at the run's limits: the costliest to parse take about
+/// 80 microseconds each (`\p{L}` under the `iu` flags), so a look comes within milliseconds.
+const PACE: u32 = 64;
+
+/// What the copies of a pattern's `Paced` input share: the parser clones its input to look ahead.
+struct Pace<'a> {
+    /// Code points read since the limits were last looked at.
+    read: Cell<u32>,
+    /// The limits ended the run: the input has ended, for every copy of it.
+    stopped: Cell<bool>,
+    check: RefCell<&'a mut dyn FnMut() -> bool>,
+}
+
+/// A pattern's code points as the parser reads them, which end once the run's limits are spent. `regress` can't be
+/// interrupted, but its parser reads its input as it goes: when the input ends, the parse does.
+#[derive(Clone)]
+struct Paced<'p, 'c, I> {
+    points: I,
+    pace: &'p Pace<'c>,
+}
+
+impl<I: Iterator<Item = u32>> Iterator for Paced<'_, '_, I> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let pace = self.pace;
+        if pace.stopped.get() {
+            return None;
+        }
+        let read = pace.read.get() + 1;
+        pace.read.set(read % PACE);
+        if read == PACE && !(pace.check.borrow_mut())() {
+            pace.stopped.set(true);
+            return None;
+        }
+        self.points.next()
+    }
+}
+
+/// Whether the run has a time limit (`timeout_ms` or `slice_ms`): only then is a search or a compile checked.
+fn time_limited(vm: &Vm) -> bool {
+    vm.limits.timeout_ms.is_some() || vm.limits.slice_ms.is_some()
+}
+
+/// `compile` for a run, whose time limits a compile counts against. They are looked at before it, so that a loop of
+/// compiles stops at them however short it is (20,000 of them are otherwise one stretch between two checks), and
+/// during its parse, every `PACE` code points. What the parse made is then optimized and emitted without a look,
+/// for a time that goes by the pattern's length: so a run with a time limit refuses a pattern longer than
+/// `Limits::max_regex_pattern_length`, before it reads it.
+fn compile_in(vm: &mut Vm, pattern: &str, flags: &str) -> Compiled {
+    if vm.check_time().is_err() {
+        return Err(CompileError::Stopped);
+    }
+    let limited = time_limited(vm);
+    let cap = vm
+        .limits
+        .max_regex_pattern_length
+        .or(limited.then_some(DEFAULT_MAX_REGEX_PATTERN_LENGTH));
+    // A pattern has no more code units than bytes, so most are known to fit by their length alone.
+    if let Some(cap) = cap
+        && pattern.len() > cap
+        && crate::strings::units_of(pattern).len() > cap
+    {
+        return Err(CompileError::TooLong(cap));
+    }
+    if !limited {
+        return compile(pattern, flags);
+    }
+    compile_paced(pattern, flags, &mut || vm.check_time().is_ok())
 }
 
 /// Validates and orders the flags, then compiles the pattern.
-pub fn compile(pattern: &str, flags: &str) -> Result<(regress::Regex, String), CompileError> {
+pub fn compile(pattern: &str, flags: &str) -> Compiled {
+    compile_paced(pattern, flags, &mut || true)
+}
+
+/// `compile`, asking `check` every `PACE` code points of the parse whether it goes on.
+fn compile_paced(pattern: &str, flags: &str, check: &mut dyn FnMut() -> bool) -> Compiled {
     const ORDER: &str = "dgimsuvy";
     let mut seen = [false; 8];
     for c in flags.chars() {
@@ -87,23 +177,37 @@ pub fn compile(pattern: &str, flags: &str) -> Result<(regress::Regex, String), C
     let pattern = expanded.as_deref().unwrap_or(pattern);
     // Without the unicode flags a pattern is code units, like the text it matches.
     // A carrier pattern holds lone surrogates, which only code points can pass on.
+    // The parser clones its input to look ahead, so it reads the units through a borrow: the clone of an iterator
+    // that owns them copies all that are left, each time, which took a second for 300 KiB of groups.
+    let units = crate::strings::units_of(pattern);
+    let pace = &Pace {
+        read: Cell::new(0),
+        stopped: Cell::new(false),
+        check: RefCell::new(check),
+    };
+    let chars = || Paced {
+        points: pattern.chars().map(u32::from),
+        pace,
+    };
     let compiled = if (rflags.unicode || rflags.unicode_sets) && crate::strings::has_mark(pattern) {
-        let points = char::decode_utf16(crate::strings::units_of(pattern)).map(|r| match r {
+        let points = char::decode_utf16(units.iter().copied()).map(|r| match r {
             Ok(c) => c as u32,
             Err(e) => e.unpaired_surrogate() as u32,
         });
-        regress::Regex::from_unicode(points, rflags)
+        regress::Regex::from_unicode(Paced { points, pace }, rflags)
     } else if rflags.unicode || rflags.unicode_sets {
-        regress::Regex::with_flags(pattern, rflags)
+        regress::Regex::from_unicode(chars(), rflags)
     } else {
-        regress::Regex::from_unicode(
-            crate::strings::units_of(pattern).into_iter().map(u32::from),
-            rflags,
-        )
-        .or_else(|_| regress::Regex::with_flags(pattern, rflags))
+        let points = units.iter().map(|u| u32::from(*u));
+        regress::Regex::from_unicode(Paced { points, pace }, rflags)
+            .or_else(|_| regress::Regex::from_unicode(chars(), rflags))
     };
+    // A parse the limits cut short read a pattern that ends early: whatever it made of it is dropped.
+    if pace.stopped.get() {
+        return Err(CompileError::Stopped);
+    }
     match compiled {
-        Ok(r) => Ok((r, ordered)),
+        Ok(r) => Ok((Arc::new(r), ordered)),
         Err(e) => Err(CompileError::Pattern(e.to_string())),
     }
 }
@@ -325,7 +429,7 @@ pub fn setup(vm: &mut Vm) {
 /// A new RegExp object, or the program's `SyntaxError` when the pattern or flags are invalid.
 pub fn new_regexp(vm: &mut Vm, pattern: &str, flags: &str) -> Res {
     super::ensure(vm, super::LAZY_REGEXP);
-    match compile(pattern, flags) {
+    match compile_in(vm, pattern, flags) {
         Ok((regex, flags)) => {
             let proto = vm.realm.std.regexp;
             let data = RegExpData {
@@ -346,6 +450,11 @@ pub fn new_regexp(vm: &mut Vm, pattern: &str, flags: &str) -> Res {
             "new RegExp(...) received {}, which is not a valid regular expression pattern ({reason}). {ESCAPE_HINT}",
             quote_json(pattern)
         ))),
+        Err(CompileError::Stopped) => Err(Value::Undef),
+        // The pattern is not quoted: it is long.
+        Err(CompileError::TooLong(cap)) => Err(vm.syntax_error(&format!(
+            "new RegExp(...) received a pattern longer than the {cap} characters a pattern may have."
+        ))),
     }
 }
 
@@ -357,6 +466,10 @@ pub fn validate_literal(pattern: &str, flags: &str) -> Result<(), String> {
         Err(CompileError::Pattern(reason)) => Err(format!(
             "Invalid regular expression: /{pattern}/{flags}: {reason}"
         )),
+        // Neither is made without a run.
+        Err(CompileError::Stopped | CompileError::TooLong(_)) => {
+            Err(format!("Invalid regular expression: /{pattern}/{flags}"))
+        }
     }
 }
 
@@ -506,20 +619,53 @@ impl Subject {
     }
 }
 
-/// The leftmost match starting at or after `start`.
+/// The steps a checked search takes between two looks at the run's limits (`regress` counts each instruction and
+/// each backtrack as a step, and a run of characters by its length): more than an ordinary search takes, so that one
+/// reads no clock, and well under a millisecond of work.
+const CHECK_STEPS: u64 = 1 << 14;
+
+/// Matches between periodic time checks inside global/split match loops.
+const MATCH_CHECK_MASK: usize = 0xfff;
+
+/// The leftmost match starting at or after `start`, of the regex `re` reads from the run (a RegExp's own).
+///
+/// Without a time limit this runs unchecked. With `timeout_ms` or `slice_ms`, a backtracking search has no bound
+/// of its own (`/(a+)+$/` doubles its work with each `a`), so it asks every `CHECK_STEPS` steps whether the run's
+/// limits let it go on: an ordinary search ends before it first asks, a search that finishes gives the answer an
+/// unchecked one gives, and a runaway stops at the limit, whatever it spends its time on.
 pub fn find(
-    re: &regress::Regex,
+    vm: &mut Vm,
+    re: impl Fn(&Vm) -> &Arc<regress::Regex>,
     unicode: bool,
     subject: &Subject,
     start: usize,
-) -> Option<regress::Match> {
+) -> Result<Option<regress::Match>, Value> {
     if start > subject.len() {
-        return None;
+        return Ok(None);
     }
-    match &subject.units {
-        None => re.find_from(&subject.text, start).next(),
-        Some(units) if unicode => re.find_from_utf16(units, start).next(),
-        Some(units) => re.find_from_ucs2(units, start).next(),
+    if !time_limited(vm) {
+        let regex = re(vm);
+        return Ok(match &subject.units {
+            None => regex.find_from(&subject.text, start).next(),
+            Some(units) if unicode => regex.find_from_utf16(units, start).next(),
+            Some(units) => regex.find_from_ucs2(units, start).next(),
+        });
+    }
+    // Its own handle on the regex: the search borrows it while its check borrows the run.
+    let regex = re(vm).clone();
+    let mut go_on = || vm.check_time().is_ok();
+    let found = match &subject.units {
+        None => regex.find_from_checked(&subject.text, start, CHECK_STEPS, &mut go_on),
+        Some(units) if unicode => {
+            regex.find_from_utf16_checked(units, start, CHECK_STEPS, &mut go_on)
+        }
+        Some(units) => regex.find_from_ucs2_checked(units, start, CHECK_STEPS, &mut go_on),
+    };
+    match found {
+        regress::BudgetedMatch::Match(m) => Ok(Some(m)),
+        regress::BudgetedMatch::NoMatch => Ok(None),
+        // The check ended the run, and `Vm::check_time` recorded why.
+        regress::BudgetedMatch::BudgetExhausted => Err(Value::Undef),
     }
 }
 
@@ -537,7 +683,7 @@ fn exec_raw(vm: &mut Vm, id: Id, subject: &Subject) -> Result<Option<regress::Ma
         return Ok(None);
     }
     let start = start as usize;
-    let m = find(&data(vm, id).regex, unicode, subject, start);
+    let m = find(vm, |vm| &data(vm, id).regex, unicode, subject, start)?;
     let m = match m {
         Some(m) if !sticky || m.start() == start => m,
         _ => {
@@ -790,7 +936,7 @@ fn pattern_arg(vm: &mut Vm, v: &Value, method: &str, flags: &str) -> Result<Id, 
             vm.text(s).to_owned()
         }
     };
-    match compile(&source, flags) {
+    match compile_in(vm, &source, flags) {
         Ok((regex, flags)) => {
             let proto = vm.realm.std.regexp;
             let data = RegExpData {
@@ -801,10 +947,14 @@ fn pattern_arg(vm: &mut Vm, v: &Value, method: &str, flags: &str) -> Result<Id, 
             };
             Ok(vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data)))))
         }
+        Err(CompileError::Stopped) => Err(Value::Undef),
+        Err(CompileError::TooLong(cap)) => Err(vm.syntax_error(&format!(
+            "String.{method} received a pattern longer than the {cap} characters a pattern may have."
+        ))),
         Err(e) => {
             let reason = match e {
-                CompileError::Flags => "Invalid flags".to_owned(),
                 CompileError::Pattern(r) => r,
+                _ => "Invalid flags".to_owned(),
             };
             Err(vm.syntax_error(&format!(
                 "String.{method} received the string {}, which is not a valid regular expression pattern ({reason}). {ESCAPE_HINT}",
@@ -829,6 +979,9 @@ pub fn string_match(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
         }
         let v = subject.slice(m.start(), m.end());
         out.push(vm.string_val(v));
+        if out.len() & MATCH_CHECK_MASK == 0 {
+            vm.check_time()?;
+        }
         if m.start() == m.end() {
             let next = subject.advance(m.end(), unicode);
             data_mut(vm, id).last_index = next as f64;
@@ -863,6 +1016,9 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
             return Err(vm.range_error("Invalid array length"));
         }
         out.push(match_array(vm, &subject, s, &m, indices));
+        if out.len() & MATCH_CHECK_MASK == 0 {
+            vm.check_time()?;
+        }
         if m.start() == m.end() {
             let next = subject.advance(m.end(), unicode);
             data_mut(vm, cid).last_index = next as f64;
@@ -886,7 +1042,7 @@ pub fn string_search(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     let subject = Subject::new(vm, s);
     let r = data(vm, id);
     let (sticky, unicode) = (r.sticky(), r.full_unicode());
-    let m = find(&r.regex, unicode, &subject, 0);
+    let m = find(vm, |vm| &data(vm, id).regex, unicode, &subject, 0)?;
     Ok(Value::Num(match m {
         Some(m) if !sticky || m.start() == 0 => m.start() as f64,
         _ => -1.0,
@@ -1024,6 +1180,9 @@ fn collect_matches(vm: &mut Vm, id: Id, subject: &Subject, all: bool) -> Result<
         if !global || !all {
             break;
         }
+        if found.len() & MATCH_CHECK_MASK == 0 {
+            vm.check_time()?;
+        }
         if m.start() == m.end() {
             let next = subject.advance(m.end(), unicode);
             data_mut(vm, id).last_index = next as f64;
@@ -1139,22 +1298,27 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
     let subject = Subject::new(vm, s);
     let r = data(vm, re);
     let unicode = r.full_unicode();
-    let regex = r.regex.clone();
     let mut out: Vec<Value> = Vec::new();
     if lim == 0 {
         return Ok(vm.new_array(out));
     }
     let size = subject.len();
     if size == 0 {
-        if find(&regex, unicode, &subject, 0).is_some_and(|m| m.start() == 0) {
+        if find(vm, |vm| &data(vm, re).regex, unicode, &subject, 0)?.is_some_and(|m| m.start() == 0)
+        {
             return Ok(vm.new_array(out));
         }
         return Ok(vm.new_array(vec![Value::Str(s)]));
     }
     let mut p = 0;
     let mut q = 0;
+    let mut steps = 0usize;
     while q < size {
-        let Some(m) = find(&regex, unicode, &subject, q) else {
+        steps += 1;
+        if steps & MATCH_CHECK_MASK == 0 {
+            vm.check_time()?;
+        }
+        let Some(m) = find(vm, |vm| &data(vm, re).regex, unicode, &subject, q)? else {
             break;
         };
         if m.start() >= size {

@@ -417,6 +417,9 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
+    if let Some(n) = limits.max_regex_pattern_length {
+        header["limits"]["maxRegexPatternLength"] = json!(n);
+    }
     // The run's time is its CPU time (`activeMs` too); a wall-clock run's header is as it always was.
     if limits.clock == crate::Clock::ThreadCpu {
         header["limits"]["clock"] = json!("threadCpu");
@@ -2156,6 +2159,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         hosts: string(field(header, "hosts")?)?,
         limits: Limits {
             timeout_ms: opt("timeoutMs")?,
+            max_regex_pattern_length: limits
+                .get("maxRegexPatternLength")
+                .and_then(J::as_u64)
+                .map(|n| n as usize),
             max_output_bytes: opt("maxOutputBytes")?.map(|n| n as usize),
             max_heap_bytes: limits.get("maxHeapBytes").and_then(J::as_u64),
             slice_ms: limits.get("sliceMs").and_then(J::as_u64),

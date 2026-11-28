@@ -7,6 +7,13 @@ use std::fmt;
 pub struct Limits {
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<usize>,
+    /// The most UTF-16 code units (a string's `length`) the pattern of a regular expression may have: a longer one is
+    /// refused with a `SyntaxError` where the program makes it. `None` (the default) is
+    /// [`DEFAULT_MAX_REGEX_PATTERN_LENGTH`](crate::DEFAULT_MAX_REGEX_PATTERN_LENGTH) (64 KiB) for a run with
+    /// `timeout_ms` or `slice_ms`, and no cap of this kind for a run without. A pattern is parsed under the time
+    /// limits, but what follows the parse can't be interrupted and takes time by the pattern's length: 26 ms at
+    /// 64 KiB, 0.7 s at the 1 MiB every pattern is held to.
+    pub max_regex_pattern_length: Option<usize>,
     /// The most bytes the run's heap may hold: everything it can still reach, in the size model the reference
     /// shares (see `heap.rs`), not the process's memory. A run over it stops with `MemoryLimitExceeded`.
     pub max_heap_bytes: Option<u64>,
