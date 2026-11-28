@@ -1,6 +1,7 @@
 //! The runtime a host makes, the counterpart of the reference's `Runtime.make`: the host globals every run gets, its
 //! modules, limits and translation, and the outcome of a run.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::host::RunId;
@@ -45,10 +46,13 @@ impl Outcome {
 
 /// The run a runtime's globals are made for, the reference's `Run`: its id, and metadata its host functions may keep
 /// across a suspend. A clone is the same run.
+const UNMEASURED: u64 = u64::MAX;
+
 #[derive(Clone)]
 pub struct Run {
     pub(crate) id: RunId,
     metadata: Arc<Mutex<Data>>,
+    heap_bytes: Arc<AtomicU64>,
     #[cfg(feature = "gc-stats")]
     stats: Arc<Mutex<crate::HeapStats>>,
 }
@@ -58,9 +62,26 @@ impl Run {
         Self {
             id: Arc::new(id.map(std::sync::OnceLock::from).unwrap_or_default()),
             metadata: Arc::new(Mutex::new(metadata)),
+            heap_bytes: Arc::new(AtomicU64::new(UNMEASURED)),
             #[cfg(feature = "gc-stats")]
             stats: Arc::default(),
         }
+    }
+
+    /// The last measured reachable bytes of the run's heap, in the size model of
+    /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes): updated whenever the heap meter measures (at
+    /// allocation milestones, on the first wait for the host, as the body returns, and when the run ends). `None`
+    /// before the first measurement or when the run has no `max_heap_bytes`.
+    pub fn heap_bytes(&self) -> Option<u64> {
+        match self.heap_bytes.load(Ordering::Relaxed) {
+            UNMEASURED => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    pub(crate) fn set_heap_bytes(&self, bytes: u64) {
+        self.heap_bytes
+            .store(bytes.min(UNMEASURED - 1), Ordering::Relaxed);
     }
 
     /// The run's heap as of its last stop for the host (`gc-stats` builds only).

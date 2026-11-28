@@ -1922,6 +1922,7 @@ impl Vm {
         // The reference measures the heap here when that is due, where its driver takes the calls.
         if self.heap_meter.is_some() && self.fatal.is_none() && self.replay_meter.is_none() {
             self.heap_point(0);
+            self.heap_wait();
             // Over the limit, the run ends before the calls start, as there.
             if self.fatal.is_some() {
                 return;
