@@ -29,6 +29,7 @@ import { Invoke } from "./signals.js"
 import { withPrimitives, withReads } from "./callback.js"
 import { formatValue } from "../stdlib/console.js"
 import { inPrelude } from "./source.js"
+import { CompileError } from "../compiler/compile.js"
 
 /**
  * A host error's message as text. A host can store anything there; an object must not cross as itself, and turning it
@@ -50,6 +51,8 @@ export const errorType = (error: Error): ErrorType => {
 }
 
 export const normalizeError = (error: unknown): Diagnostic => {
+  if (error instanceof CompileError) return error.diagnostic
+
   if (error instanceof PendingThrow) {
     const location = error.node?.loc ? sourceLocation(error.node) : undefined
     return {

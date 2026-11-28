@@ -495,7 +495,6 @@ pub(crate) fn from_async_code(vm: &mut Vm, live: bool) -> Option<usize> {
                 Op::Closure(i) => *i += protos,
                 Op::Const(i)
                 | Op::ThrowType(i)
-                | Op::ThrowUnsupported(i)
                 | Op::ThrowSyntax(i)
                 | Op::ThrowRange(i)
                 | Op::ThrowReference(i) => *i += consts,

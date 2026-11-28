@@ -100,7 +100,7 @@ import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./asy
 import type { Code } from "./code.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { SnapshotError } from "./snapshot/codec.js"
-import { compileSource } from "./compiler/compile.js"
+import { CompileError, compileSource } from "./compiler/compile.js"
 import {
   AsyncFromSyncIterator,
   completeGeneratorReturn,
@@ -230,12 +230,12 @@ const allocRegs = (size: number): Array<unknown> => {
   return regs
 }
 
-/** A program's bytecode, or the RangeError of one nested deeper than the compiler's host stack. */
-export const compileCodes = (source: Source): ReadonlyArray<Code> | RangeError => {
+/** A program's bytecode, or a compile-time diagnostic / stack-overflow RangeError. */
+export const compileCodes = (source: Source): ReadonlyArray<Code> | RangeError | CompileError => {
   try {
     return compileSource(source)
   } catch (error) {
-    if (error instanceof RangeError) return error
+    if (error instanceof RangeError || error instanceof CompileError) return error
     if (isHostStackOverflow(error)) return new RangeError(error.message)
     throw error
   }
@@ -326,12 +326,12 @@ export class Vm {
   }
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
-  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError): void {
+  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError | CompileError): void {
     if (!warmed) warmupVm(this)
     this.ctx.sources.set(source.id, source)
     const codes = compiled ?? compileCodes(source)
-    // A program nested deeper than the compiler's host stack fails the run, as running it would.
-    if (codes instanceof RangeError) {
+    // A program with unsupported syntax or nested deeper than the compiler's host stack fails before running.
+    if (codes instanceof RangeError || codes instanceof CompileError) {
       this.outcome = abrupt(codes)
       return
     }

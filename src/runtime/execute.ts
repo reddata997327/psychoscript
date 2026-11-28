@@ -12,6 +12,7 @@ import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { fitsBigIntSize } from "./limits.js"
 import { Interruption } from "./signals.js"
 import { Source } from "./source.js"
+import { CompileError } from "../compiler/compile.js"
 import { compileCodes, type Vm } from "../vm.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
@@ -172,7 +173,7 @@ export class Compiled {
 
 /**
  * Parses and compiles a program, or gives the diagnostic its run would fail with before running anything: an empty
- * program or a syntax error. Unsupported syntax still fails where it runs, as from source.
+ * program, a syntax error, or unsupported syntax.
  */
 export const compileProgram = (
   code: string,
@@ -186,7 +187,9 @@ export const compileProgram = (
   }
   const parsed = parseProgram(code)
   if (!parsed.ok) return parsed
-  const compiled = new Compiled(code, parsed.source, compileCodes(parsed.source))
+  const codes = compileCodes(parsed.source)
+  if (codes instanceof CompileError) return { ok: false, error: codes.diagnostic }
+  const compiled = new Compiled(code, parsed.source, codes)
   // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
   if (code.length <= MAX_COMPILED_TEXT && !(compiled.codes instanceof RangeError)) {
     if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)

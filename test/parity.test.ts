@@ -411,16 +411,18 @@ describe("Error values and instanceof", () => {
     ])
   })
 
-  test("interpreter failures are TypeErrors; unsupported syntax is a SyntaxError", async () => {
+  test("interpreter failures are TypeErrors; unsupported syntax fails at compile time", async () => {
     expect(await value(`try { null.x } catch (e) { return [e.name, e instanceof TypeError] }`)).toEqual([
       "TypeError",
       true,
     ])
     expect(await value(`try { host + 1 } catch (e) { return e.name }`)).toBe("TypeError")
-    expect(await value(`try { class A { #x } } catch (e) { return [e.name, e instanceof SyntaxError] }`)).toEqual([
-      "SyntaxError",
-      true,
-    ])
+    const result = await run(`try { class A { #x } } catch (e) { return e.name }`)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error.kind).toBe("UnsupportedSyntax")
+      expect(result.error.message).toStartWith("SyntaxError: Private class members (#name) are not supported.")
+    }
   })
 
   test("errors inherit constructor and instanceof through a real prototype chain", async () => {

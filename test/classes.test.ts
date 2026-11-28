@@ -1,11 +1,17 @@
 import { describe, expect, test } from "bun:test"
-import { compileSource } from "../src/compiler/compile.js"
+import { CompileError, compileSource } from "../src/compiler/compile.js"
 import { verifyAll } from "./verify-bytecode.js"
 import { parseVmSource, runProgram } from "./run.js"
 
 const run = (code: string) => {
   const parsed = parseVmSource(code)
-  if (parsed.ok) expect(verifyAll(compileSource(parsed.source, { noCache: true }))).toEqual([])
+  if (parsed.ok) {
+    try {
+      expect(verifyAll(compileSource(parsed.source, { noCache: true }))).toEqual([])
+    } catch (error) {
+      if (!(error instanceof CompileError)) throw error
+    }
+  }
   return runProgram(code)
 }
 

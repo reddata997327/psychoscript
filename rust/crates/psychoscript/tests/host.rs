@@ -964,21 +964,20 @@ fn a_compiled_program_runs_as_its_source_does_again_and_at_once_with_each_runs_b
 }
 
 #[test]
-fn compiling_gives_the_diagnostic_a_run_would_fail_with_first_unsupported_syntax_still_fails_where_it_runs()
- {
+fn compiling_gives_the_diagnostic_a_run_would_fail_with_first_including_unsupported_syntax() {
     let rt = twice_runtime();
-    for code in ["  ", "return (", "export const x = 1"] {
+    for code in [
+        "  ",
+        "return (",
+        "export const x = 1",
+        "const a = 1\nif (false) { with ({}) {} }",
+    ] {
         let d = rt.compile(code).expect_err(code);
         assert_eq!(
             format!("{:?}", Err::<(), _>(d)),
             format!("{:?}", rt.execute(code).result)
         );
     }
-    let unsupported = "const a = 1; class A {}";
-    assert_eq!(
-        shown(&rt.execute(&compiled(&rt, unsupported))),
-        shown(&rt.execute(unsupported))
-    );
 }
 
 #[test]

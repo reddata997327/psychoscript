@@ -36,19 +36,6 @@ await run(async () => {
   function f() {}; class A extends f {}
 })
 await run(async () => {
-  class A { #x = 1 }
-})
-await run(async () => {
-  class A { #m() {} }
-})
-await run(async () => {
-  class A { static { } }
-})
-await run(async () => {
-  function f() { return new.target }
-  return f()
-})
-await run(async () => {
   function f() {}
   return new f()
 })
@@ -68,16 +55,6 @@ await run(async () => {
   class A {}
   class B extends A { constructor() { super(); super() } }
   return new B()
-})
-await run(async () => {
-  class A {}
-  class B extends A { constructor() { const f = () => super(); f() } }
-  return new B()
-})
-await run(async () => {
-  class A {}
-  class B extends A { m() { [super.x] = [1] } }
-  return new B().m()
 })
 await run(async () => {
   class A { static ["prototype"]() {} }

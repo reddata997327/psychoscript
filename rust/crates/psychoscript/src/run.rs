@@ -95,11 +95,16 @@ pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
 fn compile_diagnostic(code: &str, e: CompileError) -> Diagnostic {
     let location = e.offset.map(|o| line_col(code, o));
     let message = format!("{}{}", e.message, suffix(location));
+    let suggestions = if e.kind == DiagnosticKind::UnsupportedSyntax {
+        vec![crate::compiler::SUPPORTED_SYNTAX.into()]
+    } else {
+        Vec::new()
+    };
     Diagnostic {
         kind: e.kind,
         message: message.into(),
         location,
-        suggestions: Vec::new(),
+        suggestions,
     }
 }
 

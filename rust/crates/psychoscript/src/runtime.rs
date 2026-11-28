@@ -312,7 +312,7 @@ impl Runtime {
 
     /// Parses and compiles a program once, for [`Runtime::program`] and the `execute` methods to run many times
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
-    /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
+    /// error, or unsupported syntax). A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
         crate::run::compile_program(code)
     }
