@@ -35,6 +35,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Symbol",
     "Iterator",
     "Number",
+    "BigInt",
     "String",
     "Boolean",
     "parseInt",

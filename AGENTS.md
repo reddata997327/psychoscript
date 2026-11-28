@@ -6,6 +6,8 @@
   the VM, snapshots or suspend.
 - After changing `src/prelude/` or opcodes, run `bun run script/prelude.ts` and commit
   `src/prelude/bytecode.json`.
+- After changing globals or built-in methods, run `bun run script/globals-dts.ts` and commit
+  `psychoscript.d.ts` and `rust/crates/psychoscript/src/typed-arrays.d.ts`.
 - test262: sync with `bun run script/sync-test262.ts <checkout>` at the revision in `test/test262/manifest.json`, then
   `bun test test/test262.test.ts`. Update `skipped.txt` with `bun run script/test262-report.ts --write`.
 - Keep `interpreter-support.md` and `README.md` in step with behavior changes.

@@ -54,6 +54,7 @@ let mesh = HostFunction::new(|_, _| HostValue::TypedArray(TypedArray::from_f32(&
 | `limits.timeoutMs`, `limits.maxOutputBytes` | `Limits::timeout_ms`, `Limits::max_output_bytes` |
 | `translate: { functions, promises }` | `Translate { functions, promises }` |
 | an `AbortSignal` | dropping the future or the `Program` |
+| `psychoscript/globals.d.ts` | `psychoscript::GLOBALS_DTS` (includes the Rust-only typed arrays) |
 
 ## Differences from the TypeScript implementation
 

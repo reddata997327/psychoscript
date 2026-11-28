@@ -301,7 +301,9 @@ globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigIn
 `atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `Uint8Array`, Node's `Buffer`, and
 `console`.
 
-[`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
+[`interpreter-support.md`](interpreter-support.md) is the detailed support matrix. Type-check programs against the
+language's globals with `tsc` (`"noLib": true`) using the generated `psychoscript/globals.d.ts` library file
+([`psychoscript.d.ts`](psychoscript.d.ts)).
 
 ## Not supported
 

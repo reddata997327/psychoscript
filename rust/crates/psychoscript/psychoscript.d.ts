@@ -1,0 +1,1 @@
+../../../psychoscript.d.ts
