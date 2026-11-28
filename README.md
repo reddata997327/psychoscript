@@ -336,7 +336,11 @@ Unsupported syntax fails before the program runs, with a hint.
   `Symbol.toStringTag` exist).
 - **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, `DataView`, resizable or shared
   buffers, `WeakRef`, and `FinalizationRegistry`.
-- **TypeScript syntax:** programs must be plain JavaScript.
+- **Non-erasable TypeScript syntax:** pass `{ typescript: true }` to `execute`, `program`, `compile` or
+  `parseProgram` to run erasable TypeScript (type annotations, `interface`, `type`, `as`, `satisfies`, `!`,
+  generics, `import type`/`export type`, `declare`, type-only `namespace`, and class member modifiers are erased at
+  compile time). Syntax with runtime meaning (`enum`, `namespace` with values, parameter properties, decorators,
+  `import x = require`, `export =`, and `<T>expr` assertions) is refused with `UnsupportedSyntax` at its line.
 
 ## Determinism
 

@@ -28,6 +28,7 @@ enum State {
 pub(crate) struct Running {
     pub vm: Vm,
     pub code: Arc<str>,
+    pub typescript: bool,
     started: bool,
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
@@ -574,6 +575,7 @@ impl<'a> Program<'a> {
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
+                typescript: r.typescript,
                 active_ms,
             },
         );
@@ -713,10 +715,11 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
 }
 
 impl Running {
-    pub fn new(vm: Vm, code: Arc<str>) -> Self {
+    pub fn new(vm: Vm, code: Arc<str>, typescript: bool) -> Self {
         Self {
             vm,
             code,
+            typescript,
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,

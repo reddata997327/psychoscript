@@ -47,7 +47,9 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
         },
     };
     let rt = runtime(limits, translate);
-    let options = ProgramOptions::new().bindings(bindings);
+    let options = ProgramOptions::new()
+        .bindings(bindings)
+        .typescript(expected["typescript"].as_bool().unwrap_or(false));
     let run = || match future {
         true => drive(rt.execute_async(code, &options)).unwrap_or_else(|i| psychoscript::Outcome {
             result: Err(psychoscript::Diagnostic {

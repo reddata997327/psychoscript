@@ -343,6 +343,7 @@ fn cross(c: &crate::cross::Cross) -> J {
 /// What a capture needs to know beyond the VM.
 pub struct Capture<'c> {
     pub code: &'c str,
+    pub typescript: bool,
     pub active_ms: u64,
 }
 
@@ -391,7 +392,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    let program = crate::run::compile(c.code, &mut crate::strings::Strings::fresh())
+    let program = crate::run::compile(c.code, c.typescript, &mut crate::strings::Strings::fresh())
         .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     let metadata = vm.host.run.metadata();
@@ -414,6 +415,9 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         "base": base.json(),
         "state": state_hash(&state),
     });
+    if c.typescript {
+        header["source"]["typescript"] = json!(true);
+    }
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
@@ -437,7 +441,7 @@ impl Enc<'_> {
         let vm = self.vm;
         let base = vm.snapshot_base;
         let (texts, atoms) = vm.atoms.save_from(base.bufs, base.atoms);
-        let baseline = baseline(vm, c.code)?;
+        let baseline = baseline(vm, c.code, c.typescript)?;
         let mut changed = Vec::new();
         for (id, o) in vm.heap.iter().enumerate().take(base.heap) {
             let now = self.obj(o)?;
@@ -946,10 +950,10 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 }
 
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
-fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
+fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(code, &mut atoms).map_err(|e| SnapshotError::new(e.message))?;
+    let program = crate::run::compile(code, typescript, &mut atoms)
+        .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
@@ -2112,6 +2116,7 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
     pub code: String,
+    pub typescript: bool,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2137,6 +2142,12 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     }
     let source = field(header, "source")?;
     let code = string(field(source, "code")?)?;
+    let typescript = match source.get("typescript") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("a source typescript flag is not a boolean."))?,
+    };
     if field(source, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
         return Err(SnapshotError::new("Source main does not match its hash."));
     }
@@ -2148,6 +2159,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let budget = field(header, "budget")?;
     Ok(Restored {
         code,
+        typescript,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => crate::Data::from_host(&host_value_from(saved)?),

@@ -66,7 +66,8 @@ pub use host_function::{
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use run::{Code, Compiled};
 pub use runtime::{
-    Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
+    CompileOptions, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
+    TranslatePromises,
 };
 pub use serde_json::Value as Json;
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
