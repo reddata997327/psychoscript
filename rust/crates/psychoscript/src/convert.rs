@@ -33,6 +33,182 @@ impl Vm {
     }
 }
 
+/// The byte length of a run string for `Limits::max_value_string_bytes`: UTF-8 bytes when well formed, UTF-16 bytes
+/// when carrying an unpaired surrogate.
+#[inline]
+pub(crate) fn run_text_bytes(text: &str) -> usize {
+    if !crate::strings::has_mark(text) {
+        text.len()
+    } else {
+        crate::strings::units_of(text).len() * 2
+    }
+}
+
+/// The string bytes a URLSearchParams or Headers object carries, its names and values; none for any other.
+pub(crate) fn list_bytes(kind: &Kind) -> usize {
+    let list = match kind {
+        Kind::SearchParams(p) => &p.list,
+        Kind::Headers(h) => &h.list,
+        _ => return 0,
+    };
+    list.iter().fold(0, |n: usize, (k, v)| {
+        n.saturating_add(k.len()).saturating_add(v.len())
+    })
+}
+
+/// How many bytes a crossing copies between two checks of the run's clock.
+const CLOCK_BYTES: usize = 1 << 20;
+
+/// Where a crossing value came from, formatted only when a bound fails.
+#[derive(Clone, Copy)]
+pub(crate) enum CrossScope<'a> {
+    Label(&'a str),
+    Arg(&'a str, usize),
+}
+
+/// Counts nodes and string bytes while a value crosses between the program and the host, and checks the run's clock
+/// every 1024 nodes and every MiB copied so a large copy counts against `timeout_ms` and `slice_ms`.
+///
+/// Check methods return `bool` and stash any failure in `error` (retrieved via `take_error()`) so recursive callers
+/// keep `Result<(), Value>` off debug stack frames (see `tests/value_depth.rs`).
+pub(crate) struct CrossBudget {
+    pub(crate) nodes: usize,
+    max_nodes: Option<usize>,
+    pub(crate) str_bytes: usize,
+    max_str_bytes: Option<usize>,
+    /// The bytes copied since the clock was last checked for them.
+    unchecked: usize,
+    /// True once a node or string-byte bound tripped, so callers that drop uncrossable error fields propagate it.
+    pub(crate) exceeded: bool,
+    error: Option<Value>,
+}
+
+impl CrossBudget {
+    pub(crate) fn new(limits: &crate::Limits) -> Self {
+        Self {
+            nodes: 0,
+            max_nodes: limits.max_value_nodes,
+            str_bytes: 0,
+            max_str_bytes: limits.max_value_string_bytes,
+            unchecked: 0,
+            exceeded: false,
+            error: None,
+        }
+    }
+
+    pub(crate) fn with_counts(limits: &crate::Limits, nodes: usize, str_bytes: usize) -> Self {
+        Self {
+            nodes,
+            str_bytes,
+            ..Self::new(limits)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_error(&mut self) -> Value {
+        self.error.take().unwrap_or(Value::Undef)
+    }
+
+    /// Counts one value crossing, checks the run's clock every 1024 nodes, and fails past `max_value_nodes`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn node(&mut self, vm: &mut Vm, scope: CrossScope<'_>) -> bool {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes & 0x3ff == 0
+            && let Err(e) = vm.check_time()
+        {
+            self.error = Some(e);
+            return false;
+        }
+        if let Some(max) = self.max_nodes
+            && self.nodes > max
+        {
+            return self.fail(vm, scope, "value size", max, "nodes");
+        }
+        true
+    }
+
+    /// Fails before allocating a container's storage when its children alone would pass `max_value_nodes`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn reserve(&mut self, vm: &mut Vm, children: usize, scope: CrossScope<'_>) -> bool {
+        if let Some(max) = self.max_nodes
+            && self.nodes.saturating_add(children) > max
+        {
+            return self.fail(vm, scope, "value size", max, "nodes");
+        }
+        true
+    }
+
+    /// Counts `bytes` of string data before copying it, failing past `max_value_string_bytes`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn str_bytes(&mut self, vm: &mut Vm, bytes: usize, scope: CrossScope<'_>) -> bool {
+        self.data(vm, bytes, scope, "string size")
+    }
+
+    /// Counts the `bytes` of a `Uint8Array` or `Buffer` before copying them, in the count of the strings and against
+    /// their bound: a value that holds one byte array at many places copies it at each, in a node apiece.
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn array_bytes(&mut self, vm: &mut Vm, bytes: usize, scope: CrossScope<'_>) -> bool {
+        self.data(vm, bytes, scope, "string and byte array size")
+    }
+
+    fn data(&mut self, vm: &mut Vm, bytes: usize, scope: CrossScope<'_>, kind: &str) -> bool {
+        self.str_bytes = self.str_bytes.saturating_add(bytes);
+        if let Some(max) = self.max_str_bytes
+            && self.str_bytes > max
+        {
+            return self.fail(vm, scope, kind, max, "bytes");
+        }
+        self.copy(vm, bytes)
+    }
+
+    /// Counts `bytes` about to be copied and checks the run's clock once per `CLOCK_BYTES`: a few large strings or
+    /// byte arrays are too few nodes for `node` to check it.
+    fn copy(&mut self, vm: &mut Vm, bytes: usize) -> bool {
+        if bytes < 512 {
+            return true;
+        }
+        self.unchecked = self.unchecked.saturating_add(bytes);
+        if self.unchecked < CLOCK_BYTES {
+            return true;
+        }
+        self.unchecked = 0;
+        match vm.check_time() {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail(
+        &mut self,
+        vm: &mut Vm,
+        scope: CrossScope<'_>,
+        kind: &str,
+        max: usize,
+        unit: &str,
+    ) -> bool {
+        self.exceeded = true;
+        let msg = match scope {
+            CrossScope::Label(label) => {
+                format!("{label} exceeds the maximum {kind} of {max} {unit}.")
+            }
+            CrossScope::Arg(callee, arg) => {
+                format!(
+                    "Argument {} to {callee} exceeds the maximum {kind} of {max} {unit}.",
+                    arg + 1
+                )
+            }
+        };
+        self.error = Some(vm.range_error(&msg));
+        false
+    }
+}
+
 /// A string of the result as run text (a carrier keeps unpaired surrogates: see `strings`), which `Data` decodes
 /// once the result has crossed.
 pub(crate) fn host_string(vm: &Vm, s: crate::strings::StrId) -> String {

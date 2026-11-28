@@ -326,16 +326,21 @@ fn cross(c: &crate::cross::Cross) -> J {
         Waiting::Value => 2,
         Waiting::Getter => 3,
     };
-    json!([
-        "x",
+    let mut out = vec![
+        json!("x"),
         vals(&c.roots),
         vals(&c.crossed),
-        stack,
+        J::Array(stack),
         vals(&c.ancestors),
         json!(["result"]),
-        waiting,
-        c.owed
-    ])
+        json!(waiting),
+        json!(c.owed),
+    ];
+    if c.nodes > 0 || c.str_bytes > 0 {
+        out.push(json!(c.nodes));
+        out.push(json!(c.str_bytes));
+    }
+    J::Array(out)
 }
 
 // ---------- capture ----------
@@ -426,6 +431,12 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     }
     if let Some(n) = limits.max_value_depth {
         header["limits"]["maxValueDepth"] = json!(n);
+    }
+    if let Some(n) = limits.max_value_nodes {
+        header["limits"]["maxValueNodes"] = json!(n);
+    }
+    if let Some(n) = limits.max_value_string_bytes {
+        header["limits"]["maxValueStringBytes"] = json!(n);
     }
     Ok(Snapshot(
         json!({ "format": FORMAT, "header": header, "state": state }),
@@ -1822,6 +1833,14 @@ impl Dec<'_> {
             ancestors: self.vals(f(4)?)?,
             waiting,
             owed: boolean(f(7)?)?,
+            nodes: match f(8).ok() {
+                Some(v) => uint(v)? as usize,
+                None => 0,
+            },
+            str_bytes: match f(9).ok() {
+                Some(v) => uint(v)? as usize,
+                None => 0,
+            },
         })))
     }
 
@@ -2171,6 +2190,24 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
                         .map(|d| d as usize)
                         .filter(|d| (1..=crate::MAX_VALUE_DEPTH_LIMIT).contains(d))
                         .ok_or_else(|| invalid("the value depth is out of range."))?,
+                ),
+            },
+            max_value_nodes: match limits.get("maxValueNodes") {
+                None => None,
+                Some(n) => Some(
+                    n.as_u64()
+                        .map(|n| n as usize)
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| invalid("the value node limit is out of range."))?,
+                ),
+            },
+            max_value_string_bytes: match limits.get("maxValueStringBytes") {
+                None => None,
+                Some(n) => Some(
+                    n.as_u64()
+                        .map(|n| n as usize)
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| invalid("the value string byte limit is out of range."))?,
                 ),
             },
         },

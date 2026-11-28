@@ -13,6 +13,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::Json;
+use crate::convert::{CrossBudget, CrossScope, list_bytes, run_text_bytes};
 use crate::object::*;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{NATIVE_FUEL, Reaction, Res, Vm};
@@ -31,6 +32,8 @@ pub struct Cross {
     pub waiting: Waiting,
     /// A `next` that resumed the walk owes `$vmCross`'s loop its back-edge when the walk yields or ends again.
     pub owed: bool,
+    pub nodes: usize,
+    pub str_bytes: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,11 +80,17 @@ pub enum Fast {
 
 /// The reference's `tryFastBoundaryOrJson` at the host boundary.
 pub fn fast(vm: &mut Vm, v: &Value) -> Result<Fast, Value> {
+    let bounded = vm.limits.max_value_nodes.is_some() || vm.limits.max_value_string_bytes.is_some();
     match v {
         Value::Undef | Value::Uninit => return Ok(Fast::Json(None)),
         Value::Null => return Ok(Fast::Json(Some(Json::Null))),
         Value::Bool(b) => return Ok(Fast::Json(Some(Json::Bool(*b)))),
         Value::Str(s) => {
+            let mut b = CrossBudget::new(&vm.limits);
+            let bytes = run_text_bytes(vm.text(*s));
+            if !b.str_bytes(vm, bytes, CrossScope::Label("Value")) {
+                return Err(b.take_error());
+            }
             return Ok(Fast::Json(Some(Json::String(crate::convert::host_string(
                 vm, *s,
             )))));
@@ -89,7 +98,7 @@ pub fn fast(vm: &mut Vm, v: &Value) -> Result<Fast, Value> {
         Value::Num(n) => return Ok(Fast::Json(Some(number(*n)))),
         _ => {}
     }
-    if let Some(j) = flat(vm, v) {
+    if !bounded && let Some(j) = flat(vm, v) {
         return Ok(Fast::Json(Some(j)));
     }
     let mut walk = FastWalk {
@@ -97,6 +106,7 @@ pub fn fast(vm: &mut Vm, v: &Value) -> Result<Fast, Value> {
         ancestors: Vec::new(),
         revisits: REVISITS,
         max: vm.value_depth() as u32,
+        budget: CrossBudget::new(&vm.limits),
     };
     Ok(match walk.visit(vm, v, 0)? {
         Some(j) => Fast::Json(j),
@@ -153,6 +163,7 @@ struct FastWalk {
     revisits: u32,
     /// The depth it allows: the run's `max_value_depth`.
     max: u32,
+    budget: CrossBudget,
 }
 
 /// What `FastWalk::step` makes of a value: its JSON (`None` for undefined), a need for the walk, or the object whose
@@ -195,12 +206,20 @@ impl FastWalk {
             let msg = format!("Value exceeds the maximum depth of {}.", self.max);
             return Err(vm.range_error(&msg));
         }
+        let scope = CrossScope::Label("Value");
+        if !self.budget.node(vm, scope) {
+            return Err(self.budget.take_error());
+        }
         let id = match cur {
             Value::Undef | Value::Uninit => return Ok(Visited::Done(None)),
             Value::Num(n) => return Ok(Visited::Done(Some(number(*n)))),
             Value::Null => return Ok(Visited::Done(Some(Json::Null))),
             Value::Bool(b) => return Ok(Visited::Done(Some(Json::Bool(*b)))),
             Value::Str(s) => {
+                let bytes = run_text_bytes(vm.text(*s));
+                if !self.budget.str_bytes(vm, bytes, scope) {
+                    return Err(self.budget.take_error());
+                }
                 let s = crate::convert::host_string(vm, *s);
                 return Ok(Visited::Done(Some(Json::String(s))));
             }
@@ -240,7 +259,13 @@ impl FastWalk {
         };
         if vm.is_callable(&to_json) {
             return Ok(match builtin_to_json(vm, id, &to_json) {
-                Some(j) => Visited::Done(Some(j)),
+                Some(j) => {
+                    let bytes = j.as_str().map_or(0, str::len);
+                    if !self.budget.str_bytes(vm, bytes, scope) {
+                        return Err(self.budget.take_error());
+                    }
+                    Visited::Done(Some(j))
+                }
                 None => Visited::Walk,
             });
         }
@@ -249,7 +274,11 @@ impl FastWalk {
                 crate::builtins::exotic::json_value(vm, cur, true)?;
                 return Ok(Visited::Walk);
             }
-            Kind::SearchParams(_) | Kind::Headers(_) => {
+            kind @ (Kind::SearchParams(_) | Kind::Headers(_)) => {
+                let bytes = list_bytes(kind);
+                if !self.budget.str_bytes(vm, bytes, scope) {
+                    return Err(self.budget.take_error());
+                }
                 let v = crate::builtins::exotic::json_value(vm, cur, true)?;
                 return Ok(Visited::Done(Some(
                     plain_json(vm, &v).unwrap_or(Json::Null),
@@ -260,16 +289,22 @@ impl FastWalk {
         if self.ancestors.contains(&id) {
             return Err(vm.type_error("Converting circular structure to JSON."));
         }
-        if matches!(vm.heap[id as usize].kind, Kind::Array(_))
-            && let Err(e) = vm.densify(id)
-        {
-            return Err(e);
+        if matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
+            if !self.budget.reserve(vm, vm.array_len(id), scope) {
+                return Err(self.budget.take_error());
+            }
+            vm.densify(id)?;
         }
         Ok(Visited::Open(id))
     }
 
     /// An array's items, or a Set's, as a JSON array.
     fn items(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Json>>, Value> {
+        if let Kind::Set(m) = &vm.heap[id as usize].kind
+            && !self.budget.reserve(vm, m.live, CrossScope::Label("Value"))
+        {
+            return Err(self.budget.take_error());
+        }
         let items: Vec<Value> = match &vm.heap[id as usize].kind {
             Kind::Array(items) => items
                 .iter()
@@ -293,6 +328,7 @@ impl FastWalk {
     }
 
     /// An object's own enumerable data, an error's name and message first.
+    #[allow(clippy::question_mark)]
     fn fields(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Json>>, Value> {
         let mut entries = Vec::new();
         if matches!(vm.heap[id as usize].kind, Kind::Error(_)) {
@@ -307,7 +343,14 @@ impl FastWalk {
             if name == "__proto__" {
                 continue;
             }
+            let key_bytes = run_text_bytes(name);
             let name = name.to_owned();
+            if !self
+                .budget
+                .str_bytes(vm, key_bytes, CrossScope::Label("Value"))
+            {
+                return Err(self.budget.take_error());
+            }
             match self.visit(vm, &v, depth + 1) {
                 Ok(Some(Some(j))) => {
                     out.insert(name, j);
@@ -457,6 +500,8 @@ pub fn start(vm: &mut Vm, roots: Vec<Value>) -> Id {
             ancestors: Vec::new(),
             waiting: Waiting::No,
             owed: false,
+            nodes: 0,
+            str_bytes: 0,
         })),
     ))
 }
@@ -769,26 +814,49 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 }
                 Act::Classify(val)
             }
-            Act::Classify(val) => match classify(vm, &val, &c.ancestors)? {
-                Class::Undefined => Act::Return(Value::Undef),
-                Class::Data => Act::Return(val),
-                Class::Null => Act::Return(Value::Null),
-                Class::Special => Act::Return(special(vm, &val)?),
-                Class::Set | Class::Object => {
-                    let target = match val {
-                        Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
-                            let items = match &vm.heap[id as usize].kind {
-                                Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
-                                _ => Vec::new(),
-                            };
-                            vm.new_array(items)
-                        }
-                        v => v,
-                    };
-                    c.ancestors.push(target);
-                    enter(vm, c, target)?
+            Act::Classify(val) => {
+                let mut b = CrossBudget::with_counts(&vm.limits, c.nodes, c.str_bytes);
+                let scope = CrossScope::Label("Value");
+                if !b.node(vm, scope) {
+                    return Err(b.take_error());
                 }
-            },
+                let bytes = match val {
+                    Value::Str(s) => run_text_bytes(vm.text(s)),
+                    Value::Obj(id) => list_bytes(&vm.heap[id as usize].kind),
+                    _ => 0,
+                };
+                if !b.str_bytes(vm, bytes, scope) {
+                    return Err(b.take_error());
+                }
+                (c.nodes, c.str_bytes) = (b.nodes, b.str_bytes);
+                match classify(vm, &val, &c.ancestors)? {
+                    Class::Undefined => Act::Return(Value::Undef),
+                    Class::Data => Act::Return(val),
+                    Class::Null => Act::Return(Value::Null),
+                    Class::Special => Act::Return(special(vm, &val)?),
+                    Class::Set | Class::Object => {
+                        let target = match val {
+                            Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
+                                let live = match &vm.heap[id as usize].kind {
+                                    Kind::Set(m) => m.live,
+                                    _ => 0,
+                                };
+                                if !b.reserve(vm, live, scope) {
+                                    return Err(b.take_error());
+                                }
+                                let items = match &vm.heap[id as usize].kind {
+                                    Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
+                                    _ => Vec::new(),
+                                };
+                                vm.new_array(items)
+                            }
+                            v => v,
+                        };
+                        c.ancestors.push(target);
+                        enter(vm, c, target)?
+                    }
+                }
+            }
             Act::Return(v) => {
                 c.stack.pop();
                 if c.stack.is_empty() {
@@ -821,6 +889,10 @@ fn enter(vm: &mut Vm, c: &mut Cross, target: Value) -> Result<Act, Value> {
             Value::Num(n) if n > 0.0 => n as u32,
             _ => 0,
         };
+        let mut b = CrossBudget::with_counts(&vm.limits, c.nodes, c.str_bytes);
+        if !b.reserve(vm, len as usize, CrossScope::Label("Value")) {
+            return Err(b.take_error());
+        }
         c.stack.last_mut().expect("visit").step = Step::Array {
             target,
             out,
@@ -901,6 +973,11 @@ fn returned(vm: &mut Vm, c: &mut Cross, v: Value) -> Result<Act, Value> {
                 // `$Define`.
                 vm.fuel(NATIVE_FUEL);
                 let key = vm.string_of(&k)?;
+                let mut b = CrossBudget::with_counts(&vm.limits, c.nodes, c.str_bytes);
+                if !b.str_bytes(vm, run_text_bytes(vm.text(key)), CrossScope::Label("Value")) {
+                    return Err(b.take_error());
+                }
+                c.str_bytes = b.str_bytes;
                 let atom = vm.atoms.intern_id(key);
                 vm.define(out, atom, v);
             }
