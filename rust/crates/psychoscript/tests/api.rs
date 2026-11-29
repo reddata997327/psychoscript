@@ -583,6 +583,98 @@ fn small_object_fast_paths_preserve_edge_cases() {
     );
 }
 
+// What the inline paths for an element read, a method read, a literal's field, a push of one value and a bitwise
+// operator leave to the full path, with the answers the full path gives: a hole and a key that is no index, a getter
+// and an inherited method, a field over an accessor (with and without the index of a wide object), an array that
+// can't grow or would hold itself, and operands that aren't two int32s.
+#[test]
+fn inline_reads_fields_pushes_and_bitwise_operators_preserve_edge_cases() {
+    let outcome = run(
+        &Runtime::make(),
+        r#"const t = (f) => { try { return f() } catch (e) { return e.name + ": " + e.message } }
+        const at = (a, i) => a[i]
+        const hole = [1, , 3]
+        const inherited = t(() => {
+            Array.prototype[1] = "inherited"
+            const r = at([0, , 2], 1)
+            delete Array.prototype[1]
+            return r
+        })
+        const sparse = []
+        sparse[4000000000] = "far"
+        const bytes = new Uint8Array([5, 6])
+        const args = (function () { return at(arguments, 1) })(7, 8)
+        const elems = [
+            at(hole, 0), at(hole, 1) === undefined, at(hole, 2), at(hole, 3) === undefined,
+            at(hole, -1) === undefined, at(hole, 0.5) === undefined, at(hole, -0), at(hole, "2"),
+            at(hole, NaN) === undefined, at(hole, 4294967295) === undefined, inherited, at(sparse, 4000000000),
+            at(sparse, 0) === undefined, at(Object.freeze([9]), 0), at(bytes, 1), at(bytes, 2) === undefined, args,
+            at("str", 1), t(() => at(null, 0)),
+        ]
+        const getter = { get m() { return () => "getter" } }
+        const base = { get v() { return () => "inherited getter" } }
+        const own = Object.create(base, { v: { value: () => "own" } })
+        const self = { k: 7, m() { return this.k } }
+        const methods = [
+            getter.m(), own.v(), Object.create(base).v(), self.m(), Math.max(1, 2), JSON.stringify([1]),
+            t(() => ({ m: 1 }).m()), t(() => ({}).m()), [3, 1, 2].slice(1).length, new Map([[1, 2]]).get(1),
+            t(() => Map.prototype.size()), t(() => Symbol.prototype.description()),
+        ]
+        const over = { get x() { return 1 }, x: 2 }
+        const wide = {
+            a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10, k: 11, l: 12,
+            get m() { return 13 }, n: 14, m: 15, a: 16,
+        }
+        const fields = [
+            over.x, Object.getOwnPropertyDescriptor(over, "x"), Object.keys({ a: 1, b: 2, a: 3 }),
+            ({ a: 1, b: 2, a: 3 }).a, wide.m, wide.a, Object.getOwnPropertyDescriptor(wide, "m"),
+            Object.keys(wide).join(""), ({ 1: "one", b: 2, 0: "zero" })[1], Object.keys({ 1: "one", b: 2, 0: "zero" }),
+        ]
+        const cyc = []
+        const holder = { cyc }
+        const far = []
+        far[4000000000] = 1
+        const pushes = [
+            [].push(1), [1, 2].push(3), [].push(), [].push(1, 2), t(() => Object.freeze([1]).push(2)),
+            t(() => Object.seal([1]).push(2)), t(() => Object.preventExtensions([]).push(2)),
+            t(() => Array.prototype.push.call({}, 1)), t(() => cyc.push(holder)), t(() => cyc.push(cyc)), cyc.length,
+            t(() => far.push(2)), far.length,
+            t(() => { const a = [1, , 3]; a.push(4); return a.length + ":" + (1 in a) }),
+        ]
+        const and = (a, b) => a & b, or = (a, b) => a | b, xor = (a, b) => a ^ b
+        const shl = (a, b) => a << b, shr = (a, b) => a >> b, ushr = (a, b) => a >>> b
+        const bits = [
+            and(15, 7), or(4, 2), xor(5, 3), shl(1, 3), shr(-8, 1), ushr(-1, 28), shl(1, 31), shl(1, 32), shl(1, -1),
+            ushr(-1, 0), ushr(-1, 32), or(2 ** 32 + 5, 0), or(NaN, 0), or(5.9, 0), or(-5.9, 0), and("6", 3),
+            or(Infinity, 1), shr(2 ** 31, 1), ushr(2 ** 31, 1), xor(-0, 0), shr(-1, 33), t(() => and(1n, 1)),
+            or(true, 2), or(null, 4), or(undefined, 8), String(and(3n, 5n)),
+        ]
+        return [elems, methods, fields, pushes, bits]"#,
+    );
+    let expected = r#"[
+        [1, true, 3, true, true, true, 1, 3, true, true, "inherited", "far", true, 9, 6, true, 8, "t",
+            "TypeError: Cannot read properties of null (reading '0')."],
+        ["getter", "own", "inherited getter", 7, 2, "[1]", "TypeError: The called value is not a function.",
+            "TypeError: The called value is not a function.", 2, 2,
+            "TypeError: Map.prototype.size called on incompatible receiver a data object.",
+            "TypeError: Symbol.prototype.description requires that 'this' be a Symbol."],
+        [2, {"value": 2, "writable": true, "enumerable": true, "configurable": true}, ["a", "b"], 3, 15, 16,
+            {"value": 15, "writable": true, "enumerable": true, "configurable": true}, "abcdefghijklmn", "one",
+            ["0", "1", "b"]],
+        [1, 3, 0, 2, "TypeError: Cannot add property 1, object is not extensible.",
+            "TypeError: Cannot add property 1, object is not extensible.",
+            "TypeError: Cannot add property 0, object is not extensible.",
+            "TypeError: Array.prototype.push called on incompatible receiver a data object.",
+            "TypeError: Array.push result contains a circular value.",
+            "TypeError: Array.push result contains a circular value.", 0, 4000000002, 4000000002, "4:false"],
+        [7, 6, 6, 8, -4, 15, -2147483648, 1, -2147483648, 4294967295, 4294967295, 5, 0, 5, -5, 2, 1, -1073741824,
+            1073741824, 0, -1, "TypeError: Cannot mix BigInt and other types, use explicit conversions.", 3, 4, 8,
+            "1"]
+    ]"#;
+    let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
+    assert_eq!(outcome.result.unwrap(), expected);
+}
+
 #[test]
 fn sort_fast_path_preserves_bound_comparators() {
     let rt = Runtime::make();
