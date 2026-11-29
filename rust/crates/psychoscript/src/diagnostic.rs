@@ -15,6 +15,12 @@ pub struct Limits {
     /// [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), as the copies recurse on the native stack once a
     /// level. A value nested deeper fails with a `TypeError` (a `RangeError` for the result and `JSON.stringify`).
     pub max_value_depth: Option<usize>,
+    /// The most bytes of source code [`Runtime::compile`](crate::Runtime::compile) and
+    /// [`Runtime::execute`](crate::Runtime::execute) accept; `None` (the default) is
+    /// [`DEFAULT_MAX_SOURCE_BYTES`](crate::DEFAULT_MAX_SOURCE_BYTES) (256 KiB). It bounds what compiling can cost:
+    /// the parser recurses once a level of syntax, a source nests no deeper than it has bytes, and the stack for it is
+    /// made to fit. In a debug build 256 KiB of `[` takes 1 GiB and 1 s to refuse, and 1 MiB of it 4 GiB and 4 s.
+    pub max_source_bytes: Option<usize>,
     /// What `timeout_ms` and `slice_ms` count; [`Clock::Wall`] by default.
     pub clock: Clock,
     /// The longest a run may compute without awaiting the host: from its start or resume, or from when a host call it
@@ -24,6 +30,13 @@ pub struct Limits {
     /// calls are left out as for the timeout: with them, it may use ten times the slice. `None` (the default) is no
     /// limit.
     pub slice_ms: Option<u64>,
+}
+
+impl Limits {
+    pub(crate) fn source_limit(&self) -> usize {
+        self.max_source_bytes
+            .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES)
+    }
 }
 
 /// What a run's `timeout_ms` and `slice_ms` count.
