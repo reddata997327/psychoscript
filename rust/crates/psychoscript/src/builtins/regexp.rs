@@ -1001,6 +1001,7 @@ fn collect_matches(vm: &mut Vm, id: Id, subject: &Subject, all: bool) -> Result<
     }
     let mut found = Vec::new();
     while let Some(m) = exec_raw(vm, id, subject)? {
+        vm.check_work((m.end() - m.start()).max(1))?;
         let captures = m
             .captures
             .iter()
@@ -1107,6 +1108,7 @@ pub fn string_replace(
     let mut out = String::new();
     let mut last = 0;
     for f in &found {
+        let before = out.len();
         out.push_str(&subject.slice(last, f.start));
         if let Some(t) = &template {
             out.push_str(&substitute(
@@ -1121,6 +1123,7 @@ pub fn string_replace(
         if out.len() > MAX_STRING_LEN {
             return Err(vm.range_error("Invalid string length"));
         }
+        vm.check_work((out.len() - before).max(1))?;
         last = f.end;
     }
     out.push_str(&subject.slice(last, subject.len()));
@@ -1160,6 +1163,8 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
         if m.start() >= size {
             break;
         }
+        // Each match is a step of the loop, whatever it makes: an empty piece is no work of its own.
+        vm.check_work(1)?;
         q = m.start();
         let e = m.end().min(size);
         if e == p {

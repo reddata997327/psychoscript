@@ -434,7 +434,7 @@ fn next_direct(vm: &mut Vm, id: Id, resumed: bool) -> Option<Res> {
     let mut back = resumed;
     loop {
         if std::mem::take(&mut back) {
-            fuel::step(vm);
+            let _ = fuel::step(vm);
         }
         let r = vm.call(&next, iter, &[]).and_then(|r| result_of(vm, r));
         let item = match r {
@@ -790,14 +790,14 @@ fn next_loop(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
 fn back_edge(vm: &mut Vm, fr: Frame) {
     if fr.index(vm, BACK) != 0 {
         fr.set_index(vm, BACK, 0);
-        fuel::step(vm);
+        let _ = fuel::step(vm);
     }
 }
 
 /// `flatMap`'s inner record is done: its loop's back-edge, back to the source.
 fn inner_done(vm: &mut Vm, fr: Frame) {
     set_inner(vm, fr, None);
-    fuel::step(vm);
+    let _ = fuel::step(vm);
 }
 
 fn set_inner(vm: &mut Vm, fr: Frame, inner: Option<(Value, Value)>) {

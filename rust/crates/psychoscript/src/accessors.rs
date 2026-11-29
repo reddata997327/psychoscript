@@ -1097,11 +1097,17 @@ impl Vm {
                     .filter(|i| !matches!(items[*i], Value::Uninit))
                     .collect();
                 for i in present {
+                    if !self.ok_work(1) {
+                        return Vec::new();
+                    }
                     out.push(self.atoms.intern(&i.to_string()));
                 }
                 if matches!(self.heap[id as usize].kind, Kind::Array(_)) {
                     if flags & SPARSE != 0 {
                         for (i, _) in self.sparse_tail(id) {
+                            if !self.ok_work(1) {
+                                return Vec::new();
+                            }
                             out.push(self.atoms.intern(&i.to_string()));
                         }
                     }

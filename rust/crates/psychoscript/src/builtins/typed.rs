@@ -3,7 +3,7 @@
 //! a `Kind::Storage` heap object which its `ArrayBuffer` and its other views reference by id; elements are read and
 //! written little-endian, with float32 rounding and integer wrapping as in JS.
 
-use super::bytes::{Bytes, Elem, Sink, as_typed, bytes_ref, collect, join_nums, rel_index};
+use super::bytes::{Bytes, Elem, Sink, as_typed, bytes_ref, collect, rel_index};
 use super::{arg, incompatible};
 use crate::object::*;
 use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
@@ -96,11 +96,11 @@ fn number_text(n: f64) -> String {
 fn buffer_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     requires_new(vm, &this, "ArrayBuffer")?;
     match to_index(vm, &arg(args, 0))? {
-        Some(n) if n <= MAX_BUFFER_BYTES as f64 => Ok(super::bytes::new_typed(
-            vm,
-            vec![0; n as usize],
-            Elem::ArrayBuffer,
-        )),
+        Some(n) if n <= MAX_BUFFER_BYTES as f64 => {
+            let n = n as usize;
+            vm.check_work(n)?;
+            Ok(super::bytes::new_typed(vm, vec![0; n], Elem::ArrayBuffer))
+        }
         _ => Err(vm.range_error("Invalid array buffer length")),
     }
 }
@@ -128,6 +128,7 @@ fn buffer_slice(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let len = bytes_ref(vm, id).len;
     let s = rel_index(vm, &arg(args, 0), len, 0)?;
     let e = rel_index(vm, &arg(args, 1), len, len)?.max(s);
+    vm.check_work(e - s)?;
     let data = bytes_ref(vm, id).data(vm)[s..e].to_vec();
     Ok(super::bytes::new_typed(vm, data, Elem::ArrayBuffer))
 }
@@ -210,6 +211,7 @@ fn typed_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return collect(vm, &source, &what, None, false, Sink::New(elem), callee);
     }
     let n = super::bytes::typed_length(vm, &source)?;
+    vm.check_work(n * elem.size())?;
     Ok(super::bytes::new_typed(vm, vec![0; n * elem.size()], elem))
 }
 
@@ -277,6 +279,7 @@ fn t_at(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn t_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "slice")?;
     let (s, e) = range(vm, id, args)?;
+    vm.check_work(e - s)?;
     let b = bytes_ref(vm, id);
     let (data, elem) = (b.view(s, e, false).to_vec(vm), b.elem);
     Ok(super::bytes::new_typed(vm, data, elem))
@@ -316,6 +319,7 @@ fn t_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let size = b.elem.size();
     let mut one = [0u8; 8];
     b.elem.write(v, &mut one);
+    vm.check_work(e.saturating_sub(s))?;
     let bytes = b.data_mut(vm);
     for i in s..e.max(s) {
         bytes[i * size..(i + 1) * size].copy_from_slice(&one[..size]);
@@ -326,6 +330,7 @@ fn t_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn t_reverse(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "reverse")?;
     let b = bytes_ref(vm, id);
+    vm.check_work(b.len)?;
     let size = b.elem.size();
     let bytes = b.data_mut(vm);
     let reversed: Vec<u8> = bytes.chunks_exact(size).rev().flatten().copied().collect();
@@ -348,6 +353,7 @@ fn t_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let Some(x) = search(&arg(args, 0)) else {
         return Ok(Value::Num(-1.0));
     };
+    vm.check_work(len.saturating_sub(from))?;
     let data = bytes_ref(vm, id).nums(vm);
     Ok(Value::Num(
         (from..len)
@@ -371,6 +377,7 @@ fn t_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
     if from < 0.0 {
         return Ok(Value::Num(-1.0));
     }
+    vm.check_work(from as usize + 1)?;
     let data = bytes_ref(vm, id).nums(vm);
     Ok(Value::Num(
         (0..=from as usize)
@@ -387,12 +394,30 @@ fn t_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let Some(x) = search(&arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
+    vm.check_work(len.saturating_sub(from))?;
     let data = bytes_ref(vm, id).nums(vm);
     Ok(Value::Bool(
         data[from.min(len)..]
             .iter()
             .any(|v| *v == x || (v.is_nan() && x.is_nan())),
     ))
+}
+
+fn join_nums_checked(vm: &mut Vm, b: &Bytes, sep: &str) -> Result<String, Value> {
+    let nums = b.nums(vm);
+    let mut out = String::new();
+    for (i, n) in nums.into_iter().enumerate() {
+        let before = out.len();
+        if i > 0 {
+            out.push_str(sep);
+        }
+        crate::value::write_num(&mut out, n);
+        if out.len() > MAX_STRING_LEN {
+            return Err(vm.range_error("Invalid string length"));
+        }
+        vm.check_work((out.len() - before).max(1))?;
+    }
+    Ok(out)
 }
 
 fn t_join(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -404,16 +429,15 @@ fn t_join(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             vm.text(s).to_owned()
         }
     };
-    let out = join_nums(vm, &bytes_ref(vm, id), &sep);
-    if out.len() > MAX_STRING_LEN {
-        return Err(vm.range_error("Invalid string length"));
-    }
+    let b = bytes_ref(vm, id);
+    let out = join_nums_checked(vm, &b, &sep)?;
     Ok(vm.string_val(out))
 }
 
 fn t_to_string(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "toString")?;
-    let out = join_nums(vm, &bytes_ref(vm, id), ",");
+    let b = bytes_ref(vm, id);
+    let out = join_nums_checked(vm, &b, ",")?;
     Ok(vm.string_val(out))
 }
 

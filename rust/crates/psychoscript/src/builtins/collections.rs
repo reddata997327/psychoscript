@@ -296,7 +296,7 @@ pub(crate) fn map_for_each_step(
     // The logical position to continue from (see `OrderedMap`), exact in a slot up to 2^53.
     let mut at = fr.index(vm, 2) as u64;
     match input {
-        Input::Returned(_) => fuel::step(vm),
+        Input::Returned(_) => fuel::step(vm)?,
         Input::Threw(e) => return Err(e),
         Input::Start | Input::Finished(_) => {}
     }

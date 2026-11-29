@@ -483,7 +483,7 @@ fn set_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
                 if answer(vm, name, result, item, found) {
                     return set_done(vm, Value::Bool(false));
                 }
-                fuel::step(vm);
+                fuel::step(vm)?;
             }
             KEYS => {
                 if let Some(step) = opened(vm, fr, r.get(), name)? {
@@ -587,13 +587,14 @@ fn ask_builtin(
     // A logical position (see `OrderedMap`): `difference` deletes from the Set it walks, which may compact it.
     let mut at = 0;
     while let Some((item, _)) = table(vm, walk).next_entry(&mut at) {
+        vm.check_work(1)?;
         let r = vm.call_counted(&has, other, &[item])?;
         let found = vm.truthy(&r);
         if answer(vm, name, result, item, found) {
             vm.bytecode_builtin();
             return Ok(Value::Bool(false));
         }
-        fuel::step(vm);
+        fuel::step(vm)?;
     }
     vm.bytecode_builtin();
     Ok(set_result(result))
@@ -716,7 +717,7 @@ fn take_key(
             }
         }
     }
-    fuel::step(vm);
+    fuel::step(vm)?;
     Ok(None)
 }
 

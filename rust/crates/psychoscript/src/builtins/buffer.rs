@@ -439,6 +439,7 @@ fn fill_with(vm: &mut Vm, data: &mut [u8], value: &Value, enc: Option<Enc>) -> R
     if pattern.is_empty() {
         return Ok(());
     }
+    vm.check_work(data.len())?;
     for (i, slot) in data.iter_mut().enumerate() {
         *slot = pattern[i % pattern.len()];
     }
@@ -447,6 +448,7 @@ fn fill_with(vm: &mut Vm, data: &mut [u8], value: &Value, enc: Option<Enc>) -> R
 
 fn buffer_alloc(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let n = size(vm, &arg(args, 0))?;
+    vm.check_work(n)?;
     let mut data = vec![0; n];
     let fill = arg(args, 1);
     if !matches!(fill, Value::Undef) {
@@ -462,6 +464,7 @@ fn buffer_alloc(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn buffer_alloc_unsafe(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let n = size(vm, &arg(args, 0))?;
+    vm.check_work(n)?;
     Ok(wrap(vm, vec![0; n]))
 }
 
@@ -533,6 +536,7 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         Value::Undef => parts.iter().map(Vec::len).sum(),
         v => size(vm, &v)?,
     };
+    vm.check_work(total)?;
     let mut out: Vec<u8> = parts.concat();
     out.resize(total, 0);
     Ok(wrap(vm, out))
@@ -589,6 +593,7 @@ fn b_to_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     } else {
         &[][..]
     };
+    vm.check_work(part.len())?;
     let out = decode(part, enc);
     Ok(vm.string_val(out))
 }
@@ -767,25 +772,31 @@ fn search(vm: &mut Vm, this: &Value, args: &[Value], name: &str, last: bool) -> 
         return Ok(-1.0);
     }
     let max_start = hay.len() - n.len();
+    let step_cost = n.len().clamp(1, 64);
     if last {
         if from < 0.0 {
             return Ok(-1.0);
         }
         let start = (from as usize).min(max_start);
-        Ok((0..=start)
-            .rev()
-            .find(|&i| hay[i..i + n.len()] == n[..])
-            .map(|i| i as f64)
-            .unwrap_or(-1.0))
+        for i in (0..=start).rev() {
+            vm.check_work(step_cost)?;
+            if hay[i..i + n.len()] == n[..] {
+                return Ok(i as f64);
+            }
+        }
+        Ok(-1.0)
     } else {
         let start = from as usize;
         if start > max_start {
             return Ok(-1.0);
         }
-        Ok((start..=max_start)
-            .find(|&i| hay[i..i + n.len()] == n[..])
-            .map(|i| i as f64)
-            .unwrap_or(-1.0))
+        for i in start..=max_start {
+            vm.check_work(step_cost)?;
+            if hay[i..i + n.len()] == n[..] {
+                return Ok(i as f64);
+            }
+        }
+        Ok(-1.0)
     }
 }
 

@@ -1157,6 +1157,7 @@ fn crypto_get_random_values(vm: &mut Vm, _this: Value, args: &[Value], _: Id) ->
             )));
         }
     };
+    vm.check_work(len)?;
     let data = random_bytes(vm, len);
     if let Some(b) = super::bytes::as_bytes(vm, &target) {
         for (i, v) in data.into_iter().enumerate() {
@@ -1181,6 +1182,7 @@ fn clone_error(vm: &mut Vm, v: &Value) -> Value {
 
 /// Copies `v`, recursing once a level on the native stack: past the run's stack budget it fails as a deep call does.
 fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
+    vm.check_work(1)?;
     let id = match v {
         Value::Obj(id) => *id,
         Value::Sym(_) => return Err(clone_error(vm, v)),
@@ -1229,6 +1231,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
             Ok(r)
         }
         Plan::Bytes(data, elem) => {
+            vm.check_work(data.len())?;
             let b = super::bytes::new_typed(vm, data, elem);
             remember(vm, memo, b.as_obj().unwrap_or(0));
             Ok(b)
@@ -1297,10 +1300,13 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
             Ok(Value::Obj(copy))
         }
         Plan::Array(len) => {
+            vm.check_work(len)?;
             let copy = vm.new_array(vec![Value::Uninit; len]);
             let cid = copy.as_obj().unwrap_or(0);
             remember(vm, memo, cid);
-            for (k, val) in vm.own_entries(id) {
+            let entries = vm.own_entries(id);
+            vm.check_work(0)?;
+            for (k, val) in entries {
                 let val = clone_value(vm, &val, memo)?;
                 vm.define(cid, k, val);
             }
@@ -1316,7 +1322,9 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
         Plan::Object => {
             let copy = vm.new_object();
             remember(vm, memo, copy);
-            for (k, val) in vm.own_entries(id) {
+            let entries = vm.own_entries(id);
+            vm.check_work(0)?;
+            for (k, val) in entries {
                 let val = clone_value(vm, &val, memo)?;
                 vm.define(copy, k, val);
             }
