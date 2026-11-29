@@ -7,14 +7,27 @@ import { Host as EffectHost, Runtime as EffectRuntime } from "../src/effect/inde
 
 type ModuleConfig =
   | { readonly kind: "global"; readonly name: string; readonly internal?: boolean }
-  | { readonly kind: "source"; readonly code: string; readonly host?: boolean; readonly internal?: boolean }
+  | {
+      readonly kind: "source"
+      readonly code: string
+      readonly host?: boolean
+      readonly internal?: boolean
+      readonly typescript?: boolean
+    }
 
 type RecordedCase = {
   readonly name: string
   readonly entry: string
-  readonly sources: ReadonlyArray<{ readonly name: string; readonly code: string; readonly host?: boolean; readonly internal?: boolean }>
+  readonly sources: ReadonlyArray<{
+    readonly name: string
+    readonly code: string
+    readonly host?: boolean
+    readonly internal?: boolean
+    readonly typescript?: boolean
+  }>
   readonly modules?: Readonly<Record<string, ModuleConfig>>
   readonly compiled?: boolean
+  readonly typescript?: boolean
   readonly compile?: { readonly ok: boolean; readonly error?: Diagnostic }
   readonly outcome?: Runtime.Result
   readonly again?: Runtime.Result
@@ -35,7 +48,12 @@ const toRuntimeModules = (modules?: Readonly<Record<string, ModuleConfig>>): Rec
         ? spec.internal
           ? { global: spec.name, internal: true }
           : spec.name
-        : { code: spec.code, ...(spec.host ? { host: true } : {}), ...(spec.internal ? { internal: true } : {}) }
+        : {
+            code: spec.code,
+            ...(spec.host ? { host: true } : {}),
+            ...(spec.internal ? { internal: true } : {}),
+            ...(spec.typescript !== undefined ? { typescript: spec.typescript } : {}),
+          }
   }
   return out
 }
@@ -86,8 +104,9 @@ describe("linked modules", () => {
     for (const entry of fixture.executes) {
       const made = make(entry.modules)
       const input = { entry: entry.entry, sources: entry.sources }
+      const tsOpt = entry.typescript ? { typescript: true } : undefined
       if (entry.compiled) {
-        const compiled = made.runtime.compile(input)
+        const compiled = made.runtime.compile(input, tsOpt)
         expect(compiled.ok, entry.name).toBe(entry.compile!.ok)
         if (compiled.ok) {
           expect(await made.runtime.execute(compiled.compiled), `${entry.name} first`).toEqual(entry.outcome!)
@@ -96,7 +115,7 @@ describe("linked modules", () => {
           expect(compiled.error, entry.name).toEqual(entry.compile!.error!)
         }
       } else {
-        expect(await made.runtime.execute(input), entry.name).toEqual(entry.outcome!)
+        expect(await made.runtime.execute(input, tsOpt), entry.name).toEqual(entry.outcome!)
       }
       expect(made.log, `${entry.name} log`).toEqual(entry.log)
     }
@@ -108,30 +127,31 @@ describe("linked modules", () => {
   })
 
   test("suspend, resume from bytes, and snapshot validation", async () => {
-    const entry = fixture.suspensions[0]!
-    const made = make(entry.modules)
-    const program = made.runtime.program({ entry: entry.entry, sources: entry.sources })
-    const running = program.run()
-    await made.waiting
-    const suspended = await program.suspend()
-    expect(suspended.ok).toBe("suspended")
-    expect(await running).toEqual(suspended)
-    if (suspended.ok !== "suspended") return
+    for (const entry of fixture.suspensions) {
+      const made = make(entry.modules)
+      const program = made.runtime.program({ entry: entry.entry, sources: entry.sources })
+      const running = program.run()
+      await made.waiting
+      const suspended = await program.suspend()
+      expect(suspended.ok, entry.name).toBe("suspended")
+      expect(await running, entry.name).toEqual(suspended)
+      if (suspended.ok !== "suspended") continue
 
-    const bytes = toBytes(suspended.state)
-    made.markResumed()
-    expect(await made.runtime.resume(bytes).run()).toEqual(entry.resume!)
-    expect(made.log).toEqual(entry.log)
+      const bytes = toBytes(suspended.state)
+      made.markResumed()
+      expect(await made.runtime.resume(bytes).run(), entry.name).toEqual(entry.resume!)
+      expect(made.log, entry.name).toEqual(entry.log)
 
-    // Mismatched internalGlobals and tampered saved sources are refused.
-    const wrong = Runtime.make({ modules: toRuntimeModules(entry.modules) })
-    await expect(wrong.resume(bytes).run()).rejects.toThrow(SnapshotError)
-    const tampered = fromBytes(bytes) as { header: { sources: Array<{ code: string }> } }
-    tampered.header.sources[0]!.code += " "
-    await expect(made.runtime.resume(tampered as never).run()).rejects.toThrow(SnapshotError)
-    const forged = fromBytes(bytes) as { header: { sources: Array<{ id: string; host?: boolean }> } }
-    forged.header.sources.find((source) => source.id === "dep.js")!.host = true
-    await expect(made.runtime.resume(forged as never).run()).rejects.toThrow(SnapshotError)
+      // Mismatched internalGlobals, tampered saved sources and a forged host mark are refused.
+      const wrong = Runtime.make({ modules: toRuntimeModules(entry.modules) })
+      await expect(wrong.resume(bytes).run()).rejects.toThrow(SnapshotError)
+      const tampered = fromBytes(bytes) as { header: { sources: Array<{ code: string }> } }
+      tampered.header.sources[0]!.code += " "
+      await expect(made.runtime.resume(tampered as never).run()).rejects.toThrow(SnapshotError)
+      const forged = fromBytes(bytes) as { header: { sources: Array<{ host?: boolean }> } }
+      forged.header.sources.find((source) => !source.host)!.host = true
+      await expect(made.runtime.resume(forged as never).run()).rejects.toThrow(SnapshotError)
+    }
   })
 
   test("works with psychoscript/effect Runtime", async () => {

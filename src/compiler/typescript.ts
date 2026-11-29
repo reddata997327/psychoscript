@@ -14,8 +14,8 @@ class UnsupportedTsError extends Error {
   }
 }
 
-const unsupportedTsDiagnostic = (message: string, loc: Position): Diagnostic => {
-  const location = { line: loc.line, column: loc.column + 1 }
+const unsupportedTsDiagnostic = (message: string, loc: Position, module?: string): Diagnostic => {
+  const location = { ...(module !== undefined ? { module } : {}), line: loc.line, column: loc.column + 1 }
   return {
     kind: "UnsupportedSyntax",
     message: `SyntaxError: ${message}${formatLocation(location)}`,
@@ -2412,13 +2412,14 @@ const TsAcornParser = Parser.extend(tsPlugin)
 export const parseTypeScriptProgram = (
   code: string,
   options: Options,
+  module?: string,
   parser: typeof Parser = TsAcornParser,
 ): { ok: true; program: Program } | { ok: false; error: Diagnostic } => {
   try {
     return { ok: true, program: parser.parse(code, options) }
   } catch (error) {
     if (error instanceof UnsupportedTsError) {
-      return { ok: false, error: unsupportedTsDiagnostic(error.message, error.loc) }
+      return { ok: false, error: unsupportedTsDiagnostic(error.message, error.loc, module) }
     }
     throw error
   }

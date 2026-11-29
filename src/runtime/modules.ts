@@ -9,7 +9,16 @@ import { define, get, Obj, type Value } from "./objects.js"
 export type ModuleSpec =
   | string
   | { readonly global: string; readonly internal?: boolean | undefined }
-  | { readonly code: string; readonly host?: boolean | undefined; readonly internal?: boolean | undefined }
+  | {
+      readonly code: string
+      readonly host?: boolean | undefined
+      readonly internal?: boolean | undefined
+      /** Parse this module as erasable TypeScript; defaults to true when the module name ends in `.ts` or `.mts`. */
+      readonly typescript?: boolean | undefined
+    }
+
+/** Whether a module name defaults to TypeScript mode (`.ts` or `.mts`). */
+export const isTypeScriptName = (name: string): boolean => name.endsWith(".ts") || name.endsWith(".mts")
 
 /**
  * What `import` and `require` load: a global, by the Node module name that provides it. `fs` loads the `fs` global

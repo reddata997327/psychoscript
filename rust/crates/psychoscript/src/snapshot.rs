@@ -443,12 +443,18 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         }
         crate::run::CompiledSource::Linked { entry, sources } => json!({
             "entry": entry,
-            "sources": sources.iter().map(|s| json!({
-                "name": s.name,
-                "code": s.code,
-                "host": s.host,
-                "hash": hex(hash(s.code.as_bytes())),
-            })).collect::<Vec<_>>(),
+            "sources": sources.iter().map(|s| {
+                let mut item = json!({
+                    "name": s.name,
+                    "code": s.code,
+                    "host": s.host,
+                    "hash": hex(hash(s.code.as_bytes())),
+                });
+                if s.typescript {
+                    item["typescript"] = json!(true);
+                }
+                item
+            }).collect::<Vec<_>>(),
             "bytecode": bytecode_hash(&program),
         }),
     };
@@ -1024,7 +1030,7 @@ fn compile_for_snapshot(
                 entry: entry.clone(),
                 sources: sources.clone(),
             };
-            crate::link::compile_linked(&input, modules, atoms)
+            crate::link::compile_linked(&input, false, modules, atoms)
                 .map(|(p, _)| p)
                 .map_err(|e| SnapshotError::new(e.message_lossy()))
         }
@@ -2247,6 +2253,12 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             let name = string(field(item, "name")?)?;
             let code = string(field(item, "code")?)?;
             let host = item.get("host").and_then(J::as_bool).unwrap_or(false);
+            let typescript = match item.get("typescript") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| invalid("a source typescript flag is not a boolean."))?,
+            };
             if field(item, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
                 return Err(SnapshotError::new(format!(
                     "Source {name} does not match its hash."
@@ -2257,6 +2269,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
                 code,
                 host,
                 internal: false,
+                typescript,
             });
         }
         RestoredSource::Linked { entry, sources }

@@ -282,6 +282,7 @@ pub(crate) fn parse_module<'a>(
     allocator: &'a Allocator,
     source: &'a str,
     is_entry: bool,
+    typescript: bool,
 ) -> R<oxc_ast::ast::Program<'a>> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(CompileError {
@@ -290,7 +291,12 @@ pub(crate) fn parse_module<'a>(
             offset: None,
         });
     }
-    let parsed = parse_with(allocator, source, SourceType::mjs(), is_entry);
+    let st = if typescript {
+        SourceType::ts().with_module(true)
+    } else {
+        SourceType::mjs()
+    };
+    let parsed = parse_with(allocator, source, st, is_entry);
     if let Some(d) = parsed.diagnostics.errors().next() {
         return Err(parse_error(source, &parsed.program, d));
     }
@@ -302,7 +308,10 @@ pub(crate) fn parse_module<'a>(
         });
     }
     let program = parsed.program;
-    check_ast(&program, false)?;
+    if typescript {
+        check_unsupported_ts(&program)?;
+    }
+    check_ast(&program, typescript)?;
     Ok(program)
 }
 
@@ -419,6 +428,7 @@ pub(crate) fn compile_linked_module<'a>(
     c.templates = std::mem::take(&mut shared.templates);
     c.names_constructor = shared.names_constructor;
     c.source = program.source_text;
+    c.typescript = mod_info.typescript;
     c.source_id = mod_info.index as u32;
     c.is_host = mod_info.host;
     c.linked = true;
@@ -1995,6 +2005,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Statement::ExportDeclaration(e) => {
                     if let Declaration::FunctionDeclaration(f) = &e.declaration {
+                        if self.typescript && (f.declare || f.body.is_none()) {
+                            continue;
+                        }
                         self.closure_for_function(f, None)?;
                         let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
                         match id {
@@ -2007,6 +2020,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Statement::ExportDefaultDeclaration(e) => {
                     if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
+                        if self.typescript && (f.declare || f.body.is_none()) {
+                            continue;
+                        }
                         self.closure_for_function(f, Some("default"))?;
                         match f.id.as_ref().and_then(|id| id.symbol_id.get()) {
                             Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
@@ -2424,10 +2440,15 @@ impl<'a, 's> Compiler<'a, 's> {
         self.linked_imports(&program.body, mod_info)?;
         self.hoist_functions(&program.body)?;
 
-        let n = program.body.len();
+        let last_runtime = if !mod_info.is_entry {
+            None
+        } else if self.typescript {
+            program.body.iter().rposition(|st| !is_erased_stmt(st))
+        } else {
+            program.body.len().checked_sub(1)
+        };
         for (i, st) in program.body.iter().enumerate() {
-            if mod_info.is_entry
-                && i + 1 == n
+            if Some(i) == last_runtime
                 && let Statement::ExpressionStatement(e) = st
             {
                 self.pos = e.span.start;
@@ -2479,6 +2500,9 @@ impl<'a, 's> Compiler<'a, 's> {
         mod_info: &LinkedModuleInfo<'a>,
     ) -> R<()> {
         for st in stmts {
+            if self.typescript && is_erased_stmt(st) {
+                continue;
+            }
             let Statement::ImportDeclaration(d) = st else {
                 continue;
             };
@@ -2498,6 +2522,9 @@ impl<'a, 's> Compiler<'a, 's> {
                             (None, &x.local, x.span.start)
                         }
                         ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                            if self.typescript && x.import_kind.is_type() {
+                                continue;
+                            }
                             (Some(x.imported.name().as_str()), &x.local, x.span.start)
                         }
                     };
@@ -5953,7 +5980,7 @@ fn is_erased_decl(d: &Declaration) -> bool {
 }
 
 /// Whether a statement is purely type-only (erased with no runtime effect in TypeScript mode).
-fn is_erased_stmt(st: &Statement) -> bool {
+pub(crate) fn is_erased_stmt(st: &Statement) -> bool {
     if let Some(d) = st.as_declaration() {
         return is_erased_decl(d);
     }

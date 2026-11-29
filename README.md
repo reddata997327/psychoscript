@@ -341,7 +341,9 @@ Unsupported syntax fails before the program runs, with a hint.
 - **Non-erasable TypeScript syntax:** pass `{ typescript: true }` to `execute`, `program`, `compile` or
   `parseProgram` to run erasable TypeScript (type annotations, `interface`, `type`, `as`, `satisfies`, `!`,
   generics, `import type`/`export type`, `declare`, type-only `namespace`, and class member modifiers are erased at
-  compile time). Syntax with runtime meaning (`enum`, `namespace` with values, parameter properties, decorators,
+  compile time). In linked-module programs, `.ts`/`.mts` sources default to TypeScript mode (overridable per source
+  with `typescript`, so a program can mix `.ts` and `.js` files). Syntax with runtime meaning (`enum`, `namespace`
+  with values, parameter properties, decorators,
   `import x = require`, `export =`, and `<T>expr` assertions) is refused with `UnsupportedSyntax` at its line.
 
 ## Determinism

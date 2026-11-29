@@ -18,6 +18,11 @@ export type SourceFile = {
   readonly host?: boolean | undefined
   /** Only host sources may import this module. */
   readonly internal?: boolean | undefined
+  /**
+   * Parse this source as erasable TypeScript. Defaults to `true` when `name` ends in `.ts` or `.mts`, or when the
+   * program's `typescript` option is `true`; pass an explicit boolean to override the filename default.
+   */
+  readonly typescript?: boolean | undefined
 }
 
 /** A multi-module program: its entry module name and its named sources. */

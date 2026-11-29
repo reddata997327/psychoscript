@@ -17,11 +17,12 @@ use crate::{
 pub enum Module {
     /// Loads a host or built-in global by name.
     Global { name: String, internal: bool },
-    /// A JavaScript module linked at compile time into multi-module programs that import it.
+    /// A JavaScript or TypeScript module linked at compile time into multi-module programs that import it.
     Source {
         code: String,
         host: bool,
         internal: bool,
+        typescript: Option<bool>,
     },
 }
 
@@ -34,22 +35,25 @@ impl Module {
         }
     }
 
-    /// A non-host JavaScript source module.
+    /// A non-host source module (defaults to TypeScript when its registered name ends in `.ts` or `.mts`, or via
+    /// [`Module::typescript`]).
     pub fn source(code: impl Into<String>) -> Self {
         Module::Source {
             code: code.into(),
             host: false,
             internal: false,
+            typescript: None,
         }
     }
 
-    /// A host-marked JavaScript source module: errors inside it locate at the nearest non-host frame and it can see
-    /// internal host globals and internal modules.
+    /// A host-marked source module: errors inside it locate at the nearest non-host frame and it can see internal host
+    /// globals and internal modules.
     pub fn host_source(code: impl Into<String>) -> Self {
         Module::Source {
             code: code.into(),
             host: true,
             internal: false,
+            typescript: None,
         }
     }
 
@@ -57,6 +61,14 @@ impl Module {
     pub fn internal(mut self) -> Self {
         match &mut self {
             Module::Global { internal, .. } | Module::Source { internal, .. } => *internal = true,
+        }
+        self
+    }
+
+    /// Enables or disables erasable TypeScript mode for a source module.
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        if let Module::Source { typescript, .. } = &mut self {
+            *typescript = Some(enabled);
         }
         self
     }

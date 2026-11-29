@@ -9,8 +9,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use psychoscript::{
-    Diagnostic, Failure, HostError, HostFunction, HostValue, Json, Module, Namespace, Outcome,
-    ProgramOptions, Resolved, RunOutcome, Runtime, Source, Sources, to_bytes,
+    CompileOptions, Diagnostic, Failure, HostError, HostFunction, HostValue, Json, Module,
+    Namespace, Outcome, ProgramOptions, Resolved, RunOutcome, Runtime, Source, Sources, to_bytes,
 };
 use serde_json::json;
 
@@ -101,10 +101,14 @@ fn build_modules(spec: &Json) -> Vec<(String, Module)> {
                 "global" => Module::global(val["name"].as_str().unwrap_or("")),
                 "source" => {
                     let code = val["code"].as_str().unwrap_or("");
-                    if val["host"].as_bool().unwrap_or(false) {
+                    let m = if val["host"].as_bool().unwrap_or(false) {
                         Module::host_source(code)
                     } else {
                         Module::source(code)
+                    };
+                    match val["typescript"].as_bool() {
+                        Some(ts) => m.typescript(ts),
+                        None => m,
                     }
                 }
                 other => panic!("unknown module kind {other}"),
@@ -121,11 +125,14 @@ fn build_sources(entry: &Json) -> Sources {
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| Source {
-                name: s["name"].as_str().unwrap().to_owned(),
-                code: s["code"].as_str().unwrap().to_owned(),
-                host: s["host"].as_bool().unwrap_or(false),
-                internal: s["internal"].as_bool().unwrap_or(false),
+            .map(|s| {
+                let mut src = Source::new(s["name"].as_str().unwrap(), s["code"].as_str().unwrap());
+                src.host = s["host"].as_bool().unwrap_or(false);
+                src.internal = s["internal"].as_bool().unwrap_or(false);
+                if let Some(ts) = s["typescript"].as_bool() {
+                    src.typescript = ts;
+                }
+                src
             })
             .collect(),
     }
@@ -286,8 +293,13 @@ fn linked_modules_match_reference_executes() {
         let state = State::default();
         let rt = make_runtime(&state, build_modules(&case["modules"]));
         let sources = build_sources(case);
+        let ts = case["typescript"].as_bool().unwrap_or(false);
         if case["compiled"] == json!(true) {
-            let compiled = rt.compile(&sources);
+            let compiled = if ts {
+                rt.compile_with(&sources, &CompileOptions::new().typescript(true))
+            } else {
+                rt.compile(&sources)
+            };
             if case["compile"]["ok"] == json!(true) {
                 let compiled = compiled.unwrap_or_else(|e| panic!("{name}: compile failed: {e:?}"));
                 assert_eq!(
@@ -308,11 +320,12 @@ fn linked_modules_match_reference_executes() {
                 );
             }
         } else {
-            assert_eq!(
-                outcome_json(&rt.execute(&sources)),
-                case["outcome"],
-                "{name}"
-            );
+            let outcome = if ts {
+                rt.execute_with(&sources, &ProgramOptions::new().typescript(true))
+            } else {
+                rt.execute(&sources)
+            };
+            assert_eq!(outcome_json(&outcome), case["outcome"], "{name}");
         }
         assert_eq!(
             Json::Array(state.log.lock().unwrap().clone()),
@@ -469,34 +482,45 @@ await failAsync()
 }
 
 /// A module is parsed and compiled on a thread with the stack its nesting needs, as a single source is, and a chain
-/// of imports is walked in a loop. Each of these overflowed the stack: the nesting forms 3,000 deep, the 40 KB of
-/// brackets a plugin's entry aborted its host with, and the chain.
+/// of imports is walked in a loop. Each of these overflowed the stack: the nesting forms 3,000 deep (500 as
+/// TypeScript), the 40 KB of brackets a plugin's entry aborted its host with, and the chain.
 #[test]
 fn deep_modules_and_long_import_chains_do_not_overflow_the_stack() {
     let importing = |from: &str, sources: Vec<Source>| {
         let entry = Source::new("init.js", format!("import {from:?}"));
         Sources::new("init.js", [entry].into_iter().chain(sources))
     };
-    // What is repeated before and after a `1`, after a head.
-    let forms: &[(&str, &str, &str)] = &[
-        ("x = ", "[", "]"),
-        ("x = ", "{a:", "}"),
-        ("x = ", "(", ")"),
-        ("x = ", "f(", ")"),
-        ("", "{", "}"),
-        ("x = ", "`${", "}`"),
-        ("x = ", "() => ", ""),
-        ("x = ", "function () { return ", " }"),
-        ("x = ", "!", ""),
-        ("x = ", "a ? 1 : ", ""),
+    // What is repeated before and after a `1`, after a head, and whether the module is TypeScript.
+    let forms: &[(&str, &str, &str, bool)] = &[
+        ("x = ", "[", "]", false),
+        ("x = ", "{a:", "}", false),
+        ("x = ", "(", ")", false),
+        ("x = ", "f(", ")", false),
+        ("", "{", "}", false),
+        ("x = ", "`${", "}`", false),
+        ("x = ", "() => ", "", false),
+        ("x = ", "function () { return ", " }", false),
+        ("x = ", "!", "", false),
+        ("x = ", "a ? 1 : ", "", false),
+        ("type X = ", "A<0, ", ">", true),
+        ("type X = ", "{ a: ", " }", true),
+        ("type X = ", "keyof\n", "", true),
+        ("x = ", "<T,>(a: T) => ", "", true),
+        ("x = ", "(a: A): B => ", "", true),
+        ("x = ", "f<A>(", ")", true),
     ];
-    for &(head, open, close) in forms {
-        let code = format!("{head}{}1{}", open.repeat(3_000), close.repeat(3_000));
-        let module = || vec![Source::new("deep.js", &code)];
-        let host = Module::host_source(&code);
+    for &(head, open, close, typescript) in forms {
+        let (name, n) = if typescript {
+            ("deep.ts", 500)
+        } else {
+            ("deep.js", 3_000)
+        };
+        let code = format!("{head}{}1{}", open.repeat(n), close.repeat(n));
+        let module = || vec![Source::new(name, &code)];
+        let host = Module::host_source(&code).typescript(typescript);
         // The entry, a module it imports, a source module of the runtime. It may compile or not: it returns.
-        let _ = Runtime::make().compile(&Sources::new("deep.js", module()));
-        let _ = Runtime::make().compile(&importing("./deep.js", module()));
+        let _ = Runtime::make().compile(&Sources::new(name, module()));
+        let _ = Runtime::make().compile(&importing(&format!("./{name}"), module()));
         let _ = Runtime::make()
             .modules([("host:deep", host)])
             .compile(&importing("host:deep", vec![]));

@@ -6,11 +6,19 @@ import type {
   Pattern,
   Statement,
 } from "acorn"
-import { BigIntLimitParser, isAcornError, parseDiagnostic } from "../runtime/execute.js"
+import { BigIntLimitParser, isAcornError, parseDiagnostic, TsBigIntLimitParser } from "../runtime/execute.js"
 import { type AstNode, type Diagnostic, type DiagnosticKind, formatLocation, sourceLocation } from "../runtime/model.js"
-import { isRelativeSpecifier, lookupModuleSpec, moduleName, type ModuleSpec, resolveRelative } from "../runtime/modules.js"
+import {
+  isRelativeSpecifier,
+  isTypeScriptName,
+  lookupModuleSpec,
+  moduleName,
+  type ModuleSpec,
+  resolveRelative,
+} from "../runtime/modules.js"
 import type { ProgramSources } from "../runtime/options.js"
 import { Source } from "../runtime/source.js"
+import { parseTypeScriptProgram } from "./typescript.js"
 
 export type ExportOrigin =
   | { readonly kind: "local"; readonly localName: string }
@@ -61,16 +69,21 @@ const parseModuleSource = (
   code: string,
   host: boolean,
   isEntry: boolean,
+  typescript: boolean,
 ): { readonly ok: true; readonly source: Source } | { readonly ok: false; readonly error: Diagnostic } => {
+  const parseOptions = {
+    ecmaVersion: "latest" as const,
+    sourceType: "module" as const,
+    allowReturnOutsideFunction: isEntry,
+    allowAwaitOutsideFunction: true,
+    locations: true,
+  }
   try {
-    const program = BigIntLimitParser.parse(code, {
-      ecmaVersion: "latest",
-      sourceType: "module",
-      allowReturnOutsideFunction: isEntry,
-      allowAwaitOutsideFunction: true,
-      locations: true,
-    })
-    return { ok: true, source: new Source(name, code, program, { moduleName: name, host }) }
+    const program = typescript
+      ? parseTypeScriptProgram(code, parseOptions, name, TsBigIntLimitParser)
+      : { ok: true as const, program: BigIntLimitParser.parse(code, parseOptions) }
+    if (!program.ok) return program
+    return { ok: true, source: new Source(name, code, program.program, { moduleName: name, host, typescript }) }
   } catch (error) {
     if (!(error instanceof SyntaxError) || !isAcornError(error)) throw error
     return { ok: false, error: parseDiagnostic(error, name) }
@@ -82,6 +95,7 @@ type SourceEntry = {
   readonly code: string
   readonly host: boolean
   readonly internal: boolean
+  readonly typescript: boolean
 }
 
 type Target =
@@ -95,6 +109,7 @@ type Target =
 export const linkProgram = (
   input: ProgramSources,
   runtimeModules: Readonly<Record<string, ModuleSpec>> = {},
+  programTypescript = false,
 ): { readonly ok: true; readonly graph: LinkedGraph } | { readonly ok: false; readonly error: Diagnostic } => {
   const inputMap = new Map<string, SourceEntry>()
   for (const file of input.sources) {
@@ -104,6 +119,7 @@ export const linkProgram = (
       code: file.code,
       host: file.host ?? false,
       internal: file.internal ?? false,
+      typescript: (file.typescript ?? isTypeScriptName(file.name)) || programTypescript,
     })
   }
   const entryFile = inputMap.get(input.entry)
@@ -147,6 +163,7 @@ export const linkProgram = (
               code: runtimeSpec.code,
               host: runtimeSpec.host ?? false,
               internal: runtimeSpec.internal ?? false,
+              typescript: (runtimeSpec.typescript ?? isTypeScriptName(specifier)) || programTypescript,
             },
           },
         }
@@ -175,7 +192,7 @@ export const linkProgram = (
 
   const visit = (entry: SourceEntry, isEntry: boolean): Diagnostic | undefined => {
     visiting.push(entry.name)
-    const parsed = parseModuleSource(entry.name, entry.code, entry.host, isEntry)
+    const parsed = parseModuleSource(entry.name, entry.code, entry.host, isEntry, entry.typescript)
     if (!parsed.ok) return parsed.error
     const parsedMod: ParsedModule = { entry, isEntry, source: parsed.source, depTargets: new Map() }
 

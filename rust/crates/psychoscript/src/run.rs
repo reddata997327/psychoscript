@@ -155,7 +155,8 @@ pub fn compile_input(
             })))
         }
         ProgramSource::Linked(sources) => {
-            let (program, used) = crate::link::compile_linked(sources, modules, &mut atoms)?;
+            let (program, used) =
+                crate::link::compile_linked(sources, typescript, modules, &mut atoms)?;
             let compiled_source = CompiledSource::Linked {
                 entry: sources.entry.clone(),
                 sources: used,
@@ -285,7 +286,12 @@ pub fn start(
         }
         Code::Sources(sources) => {
             let mut atoms = Strings::fresh();
-            match crate::link::compile_linked(sources, &setup.modules, &mut atoms) {
+            match crate::link::compile_linked(
+                sources,
+                options.typescript,
+                &setup.modules,
+                &mut atoms,
+            ) {
                 Ok((p, used)) => {
                     let cs = CompiledSource::Linked {
                         entry: sources.entry.clone(),
@@ -365,13 +371,15 @@ pub fn start_for_resume(
                 entry: entry.clone(),
                 sources,
             };
-            let (program, used) = crate::link::compile_linked(&input, &setup.modules, &mut atoms)
-                .map_err(|e| {
-                crate::snapshot::SnapshotError::new(format!(
-                    "A saved module no longer compiles in this build: {}",
-                    e.message_lossy()
-                ))
-            })?;
+            let (program, used) =
+                crate::link::compile_linked(&input, false, &setup.modules, &mut atoms).map_err(
+                    |e| {
+                        crate::snapshot::SnapshotError::new(format!(
+                            "A saved module no longer compiles in this build: {}",
+                            e.message_lossy()
+                        ))
+                    },
+                )?;
             let cs = CompiledSource::Linked {
                 entry,
                 sources: used,

@@ -40,7 +40,12 @@ export type RestoreOptions = {
   /** Links and compiles saved linked-module sources. */
   readonly compileLinked?: (
     entry: string,
-    sources: ReadonlyArray<{ readonly name: string; readonly code: string; readonly host?: boolean }>,
+    sources: ReadonlyArray<{
+      readonly name: string
+      readonly code: string
+      readonly host?: boolean
+      readonly typescript?: boolean
+    }>,
   ) => ReadonlyArray<{ readonly source: Source; readonly codes: ReadonlyArray<Code> }>
   readonly interruption: () => Interruption
 }
@@ -241,7 +246,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     }
     const compiled = options.compileLinked(
       header.entry,
-      header.sources.map((s) => ({ name: s.id, code: s.code, host: s.host })),
+      header.sources.map((s) => ({ name: s.id, code: s.code, host: s.host, typescript: s.typescript ?? false })),
     )
     if (compiled.length !== header.sources.length) {
       throw new SnapshotError("Saved linked modules no longer match this runtime.")

@@ -18,11 +18,18 @@ type SourceEntry = {
   readonly code: string
   readonly host?: boolean
   readonly internal?: boolean
+  readonly typescript?: boolean
 }
 
 type ModuleConfig =
   | { readonly kind: "global"; readonly name: string; readonly internal?: boolean }
-  | { readonly kind: "source"; readonly code: string; readonly host?: boolean; readonly internal?: boolean }
+  | {
+      readonly kind: "source"
+      readonly code: string
+      readonly host?: boolean
+      readonly internal?: boolean
+      readonly typescript?: boolean
+    }
 
 type ExecuteCase = {
   readonly name: string
@@ -30,6 +37,7 @@ type ExecuteCase = {
   readonly sources: ReadonlyArray<SourceEntry>
   readonly modules?: Readonly<Record<string, ModuleConfig>>
   readonly compiled?: boolean
+  readonly typescript?: boolean
 }
 
 type SuspendCase = {
@@ -48,7 +56,12 @@ const toRuntimeModules = (modules?: Readonly<Record<string, ModuleConfig>>) => {
         ? spec.internal
           ? { global: spec.name, internal: true }
           : spec.name
-        : { code: spec.code, ...(spec.host ? { host: true } : {}), ...(spec.internal ? { internal: true } : {}) }
+        : {
+            code: spec.code,
+            ...(spec.host ? { host: true } : {}),
+            ...(spec.internal ? { internal: true } : {}),
+            ...(spec.typescript !== undefined ? { typescript: spec.typescript } : {}),
+          }
   }
   return out
 }
@@ -438,6 +451,118 @@ export default define((setup) => {
       },
     ],
   },
+  {
+    name: "ts-linked-mixed-and-type-reexports",
+    entry: "init.ts",
+    modules: {
+      "opencode:host": { kind: "global", name: "__hostApi", internal: true },
+      "opencode:plugin": {
+        kind: "source",
+        host: true,
+        typescript: true,
+        code: `
+import { ping } from "opencode:host"
+export interface Cfg { readonly prefix: string }
+export function tag(s: string, cfg: Cfg): string {
+  return cfg.prefix + ":" + s + ":" + ping()
+}
+`,
+      },
+    },
+    sources: [
+      {
+        name: "types.ts",
+        code: `
+export interface Item { id: number; label: string }
+export type Pair<A, B> = [A, B]
+export const version: string = "v2"
+export function format(x: number): string;
+export function format(x: string): string;
+export function format(x: number | string): string { return String(x) }
+`,
+      },
+      {
+        name: "barrel.ts",
+        code: `
+export type { Item, Pair } from "./types.ts"
+export { type Item as AliasItem, version, format } from "./types.ts"
+export type * from "./types.ts"
+export { type NeverLoaded } from "./missing-types.ts"
+`,
+      },
+      { name: "plain.js", code: `export function shout(s) { return s.toUpperCase() }` },
+      {
+        name: "init.ts",
+        code: `
+import type { Item, Pair } from "./barrel.ts"
+import { type AliasItem, version, format } from "./barrel.ts"
+import type { Cfg } from "opencode:plugin"
+import { tag } from "opencode:plugin"
+import { shout } from "./plain.js"
+const item: Item = { id: 7, label: shout("ok") }
+const p: Pair<string, string> = [format(item.id), item.label] satisfies [string, string]
+const cfg: Cfg = { prefix: version }
+return [p, tag(item.label, cfg)]
+type Trailing = AliasItem
+`,
+      },
+    ],
+  },
+  {
+    // Export lists with no type in them, and a module with neither import nor export, which is still a module.
+    name: "ts-export-lists-and-top-level-for-await",
+    entry: "init.ts",
+    sources: [
+      {
+        name: "values.ts",
+        code: `const one: number = 1\nconst two: number = 2\nexport { one, two as deux }\nexport { one as default }`,
+      },
+      { name: "barrel.ts", code: `export { one, deux } from "./values.ts"\nexport { default as uno } from "./values.ts"` },
+      { name: "effects.ts", code: `for await (const n of [1, 2] as number[]) record(String(n))` },
+      { name: "init.ts", code: `import "./effects.ts"\nimport { one, deux, uno } from "./barrel.ts"\nreturn [one, deux, uno]` },
+    ],
+  },
+  {
+    name: "ts-type-only-cycle-allowed",
+    entry: "a.ts",
+    sources: [
+      { name: "b.ts", code: `import type { A } from "./a.ts"\nexport type B = { a?: A }\nexport const n: number = 9` },
+      { name: "a.ts", code: `import { n, type B } from "./b.ts"\nexport type A = { b?: B }\nreturn n` },
+    ],
+  },
+  {
+    name: "ts-non-erasable-enum-refused-with-module",
+    entry: "init.ts",
+    sources: [
+      { name: "bad.ts", code: `const a: number = 1\nexport enum Color { Red, Blue }` },
+      { name: "init.ts", code: `import { Color } from "./bad.ts"\nreturn Color` },
+    ],
+  },
+  {
+    name: "ts-value-import-of-type-refused",
+    entry: "init.ts",
+    sources: [
+      { name: "types.ts", code: `export type Foo = number` },
+      { name: "init.ts", code: `import { Foo } from "./types.ts"\nreturn Foo` },
+    ],
+  },
+  {
+    name: "ts-js-file-rejects-annotations-by-default",
+    entry: "plain.js",
+    sources: [{ name: "plain.js", code: `const x: number = 1\nreturn x` }],
+  },
+  {
+    name: "ts-explicit-source-flag-on-js",
+    entry: "plain.js",
+    sources: [{ name: "plain.js", code: `const x: number = 11\nreturn x`, typescript: true }],
+  },
+  {
+    name: "ts-program-option-enables-js-source",
+    entry: "plain.js",
+    typescript: true,
+    compiled: true,
+    sources: [{ name: "plain.js", code: `const x: number = 13\nreturn x` }],
+  },
 ]
 
 const suspensions: ReadonlyArray<SuspendCase> = [
@@ -467,13 +592,47 @@ return count + 12
       },
     ],
   },
+  {
+    name: "suspend-during-ts-module-top-level-await",
+    entry: "init.ts",
+    modules: {
+      "opencode:plugin": {
+        kind: "source",
+        host: true,
+        typescript: true,
+        code: `export async function load(n: number): Promise<number> { return await __wait(n) as number }`,
+      },
+    },
+    sources: [
+      {
+        name: "dep.ts",
+        code: `
+import { load } from "opencode:plugin"
+export type Num = number
+record("ts-dep-before")
+export const count: Num = await load(3)
+record("ts-dep-after")
+`,
+      },
+      {
+        name: "init.ts",
+        code: `
+import { count, type Num } from "./dep.ts"
+record("ts-init")
+const step: Num = 12
+return count + step
+`,
+      },
+    ],
+  },
 ]
 
 const runExecute = async (entry: ExecuteCase) => {
   const made = make(entry.modules)
   const input = { entry: entry.entry, sources: entry.sources }
+  const tsOpt = entry.typescript ? { typescript: true } : undefined
   if (entry.compiled) {
-    const compiled = made.runtime.compile(input)
+    const compiled = made.runtime.compile(input, tsOpt)
     if (!compiled.ok) {
       return { ...entry, compile: { ok: false, error: compiled.error }, outcome: null, again: null, log: made.log }
     }
@@ -481,7 +640,7 @@ const runExecute = async (entry: ExecuteCase) => {
     const again = await Effect.runPromise(made.runtime.execute(compiled.compiled))
     return { ...entry, compile: { ok: true }, outcome, again, log: made.log }
   }
-  const outcome = await Effect.runPromise(made.runtime.execute(input))
+  const outcome = await Effect.runPromise(made.runtime.execute(input, tsOpt))
   return { ...entry, outcome, log: made.log }
 }
 

@@ -225,7 +225,7 @@ export const compileProgram = (
     }
     return { ok: true, compiled }
   }
-  const linked = linkProgram(code, modules)
+  const linked = linkProgram(code, modules, options?.typescript === true)
   if (!linked.ok) return linked
   const compiledModules: Array<CompiledModule> = linked.graph.modules.map((mod) => ({
     source: mod.source,
@@ -315,7 +315,7 @@ const restoreInto = <R>(saved: unknown, vm: Vm, setup: Setup<R>): Snapshot =>
       return compiled.compiled.source
     },
     compileLinked: (entry, sources) => {
-      const linked = linkProgram({ entry, sources }, setup.modules)
+      const linked = linkProgram({ entry, sources }, setup.modules, false)
       if (!linked.ok) throw new SnapshotError(`A saved module no longer links: ${linked.error.message}`)
       return linked.graph.modules.map((mod) => ({ source: mod.source, codes: compileModule(mod) }))
     },
@@ -696,7 +696,7 @@ export const parseProgram = (
   try {
     let program: Program
     if (typescript) {
-      const parsed = parseTypeScriptProgram(code, parseOptions, TsBigIntLimitParser)
+      const parsed = parseTypeScriptProgram(code, parseOptions, undefined, TsBigIntLimitParser)
       if (!parsed.ok) return parsed
       program = parsed.program
     } else {
@@ -747,7 +747,7 @@ export const BigIntLimitParser = Parser.extend((Base) => {
   return Limited
 })
 
-const TsBigIntLimitParser = BigIntLimitParser.extend(tsPlugin)
+export const TsBigIntLimitParser = BigIntLimitParser.extend(tsPlugin)
 
 // Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
 type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }

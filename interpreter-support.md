@@ -49,9 +49,12 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       namespace (`* as`), side-effect, and named re-export (`export { … } from`) forms with read-only module
       namespaces; exports are captured when each module finishes evaluating (live mutable bindings and `export *` are
       not supported). Each reachable module runs once in dependency order (including top-level `await`); cycles and
-      unknown or missing exports fail at compile time. Diagnostics and `stack` lines name the module instead of
-      `<program>`. Sources marked `host: true` locate errors at the nearest non-host frame and may read
-      `internalGlobals` and `internal: true` modules. Snapshots and suspend/resume round-trip across linked modules.
+      unknown or missing exports fail at compile time. Erasable TypeScript mode applies per source: `.ts`/`.mts`
+      sources default to TypeScript mode (overridable via `typescript` or enabled across all sources via
+      `CompileOptions`/`ProgramOptions`), and type-only imports/exports are erased before linking. Diagnostics and
+      `stack` lines name the module instead of `<program>`. Sources marked `host: true` locate errors at the nearest
+      non-host frame and may read `internalGlobals` and `internal: true` modules. Snapshots and suspend/resume
+      round-trip across linked modules, keeping each module's TypeScript mode.
 - [x] Cooperative timeout, output bounding, and unrestricted host-call concurrency.
 - [x] The timeout fires between interpreter steps, so one built-in is bounded in what it may build: strings up to
       2^24 characters (`repeat`, `pad*`, `concat`, `join`, `+`, template literals, `JSON.stringify`), arrays up to

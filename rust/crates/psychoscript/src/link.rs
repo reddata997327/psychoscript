@@ -27,33 +27,53 @@ pub struct Source {
     pub host: bool,
     /// Only host sources may import this module.
     pub internal: bool,
+    /// Parse this source as erasable TypeScript. [`Source::new`] and [`Source::host`] default this to `true` for
+    /// `.ts` / `.mts` names and `false` otherwise; override with [`Source::typescript`].
+    pub typescript: bool,
+}
+
+/// Whether a module name defaults to TypeScript mode (`.ts` or `.mts`).
+pub(crate) fn is_ts_name(name: &str) -> bool {
+    name.ends_with(".ts") || name.ends_with(".mts")
 }
 
 impl Source {
-    /// A regular (non-host) module source.
+    /// A regular (non-host) module source. Defaults `typescript` to `true` for `.ts` / `.mts` names.
     pub fn new(name: impl Into<String>, code: impl Into<String>) -> Self {
+        let name = name.into();
+        let typescript = is_ts_name(&name);
         Self {
-            name: name.into(),
+            name,
             code: code.into(),
             host: false,
             internal: false,
+            typescript,
         }
     }
 
     /// A host-marked module source: errors inside it locate at the nearest non-host frame and it can see internal host
-    /// globals and internal modules.
+    /// globals and internal modules. Defaults `typescript` to `true` for `.ts` / `.mts` names.
     pub fn host(name: impl Into<String>, code: impl Into<String>) -> Self {
+        let name = name.into();
+        let typescript = is_ts_name(&name);
         Self {
-            name: name.into(),
+            name,
             code: code.into(),
             host: true,
             internal: false,
+            typescript,
         }
     }
 
     /// Restricts this module so only host-marked sources may import it.
     pub fn internal(mut self) -> Self {
         self.internal = true;
+        self
+    }
+
+    /// Enables or disables erasable TypeScript mode for this source.
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
         self
     }
 }
@@ -141,6 +161,7 @@ pub(crate) struct LinkedModuleInfo<'a> {
     pub name: &'a str,
     pub host: bool,
     pub is_entry: bool,
+    pub typescript: bool,
     /// Source-module target index for each linked `ImportDeclaration`, keyed by `span.start`.
     pub source_imports: FxHashMap<u32, usize>,
     /// Resolved exports in deterministic order.
@@ -153,6 +174,7 @@ struct SourceEntry<'a> {
     code: &'a str,
     host: bool,
     internal: bool,
+    typescript: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -196,25 +218,36 @@ fn diag(
 /// Parses, links, and compiles a multi-module program into one `Program`.
 pub(crate) fn compile_linked(
     input: &Sources,
+    program_typescript: bool,
     runtime_modules: &[(String, Module)],
     atoms: &mut Strings,
 ) -> Result<(Program, Vec<Source>), Diagnostic> {
     // The stack a single source gets (`run::compile`), for each source the program may be linked from, its own and
     // the runtime's, imported or not: one thread parses and compiles them all, so it has the stack the deepest of
     // them needs. A source the parser refuses for its size needs none.
-    let own = input.sources.iter().map(|s| s.code.as_str());
-    let runtime = runtime_modules.iter().filter_map(|(_, m)| match m {
-        Module::Source { code, .. } => Some(code.as_str()),
+    let own = input
+        .sources
+        .iter()
+        .map(|s| (s.code.as_str(), s.typescript));
+    let runtime = runtime_modules.iter().filter_map(|(name, m)| match m {
+        Module::Source {
+            code, typescript, ..
+        } => Some((
+            code.as_str(),
+            typescript.unwrap_or_else(|| is_ts_name(name)),
+        )),
         Module::Global { .. } => None,
     });
     let levels = own
         .chain(runtime)
-        .filter(|code| code.len() <= compiler::MAX_SOURCE_BYTES)
-        .map(|code| crate::nesting::bound(code, false))
+        .filter(|(code, _)| code.len() <= compiler::MAX_SOURCE_BYTES)
+        .map(|(code, typescript)| crate::nesting::bound(code, typescript || program_typescript))
         .max()
         .unwrap_or(0);
-    crate::run::on_compile_stack(levels, || link(input, runtime_modules, atoms))
-        .unwrap_or_else(|e| Err(diag(e.kind, e.message, None, None, None)))
+    crate::run::on_compile_stack(levels, || {
+        link(input, program_typescript, runtime_modules, atoms)
+    })
+    .unwrap_or_else(|e| Err(diag(e.kind, e.message, None, None, None)))
 }
 
 fn parse<'a>(
@@ -222,7 +255,7 @@ fn parse<'a>(
     entry: SourceEntry<'a>,
     is_entry: bool,
 ) -> Result<ParsedModule<'a>, Diagnostic> {
-    compiler::parse_module(allocator, entry.code, is_entry)
+    compiler::parse_module(allocator, entry.code, is_entry, entry.typescript)
         .map(|program| ParsedModule {
             entry,
             is_entry,
@@ -243,6 +276,7 @@ fn parse<'a>(
 /// [`compile_linked`] on the stack its sources need.
 fn link(
     input: &Sources,
+    program_typescript: bool,
     runtime_modules: &[(String, Module)],
     atoms: &mut Strings,
 ) -> Result<(Program, Vec<Source>), Diagnostic> {
@@ -264,6 +298,7 @@ fn link(
                 code: file.code.as_str(),
                 host: file.host,
                 internal: file.internal,
+                typescript: file.typescript || program_typescript,
             },
         );
     }
@@ -292,6 +327,9 @@ fn link(
         let mut import = None;
         while let Some(stmt) = module.program.body.get(*next) {
             *next += 1;
+            if entry.typescript && compiler::is_erased_stmt(stmt) {
+                continue;
+            }
             if let Statement::ExportAllDeclaration(d) = stmt {
                 return Err(diag(
                     DiagnosticKind::UnsupportedSyntax,
@@ -311,6 +349,7 @@ fn link(
                 entry,
                 specifier,
                 spec_lit.span.start,
+                program_typescript,
                 &input_map,
                 runtime_modules,
             )?;
@@ -408,6 +447,9 @@ fn link(
         }
 
         for stmt in &parsed.program.body {
+            if entry.typescript && compiler::is_erased_stmt(stmt) {
+                continue;
+            }
             match stmt {
                 Statement::ImportDeclaration(d) => {
                     let Some(&DepTarget::Source(target_entry)) =
@@ -427,6 +469,9 @@ fn link(
                                     ("default", x.span.start)
                                 }
                                 ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                                    if entry.typescript && x.import_kind.is_type() {
+                                        continue;
+                                    }
                                     (x.imported.name().as_str(), x.span.start)
                                 }
                             };
@@ -449,6 +494,9 @@ fn link(
                     DepTarget::Source(target_entry) => {
                         let target_idx = index_by_name[target_entry.name];
                         for spec in &d.specifiers {
+                            if entry.typescript && spec.export_kind.is_type() {
+                                continue;
+                            }
                             let local = spec.local.name().as_str();
                             let exported = spec.exported.name().as_str();
                             if !exported_names[target_idx].contains(local) {
@@ -478,6 +526,9 @@ fn link(
                     }
                     DepTarget::Host(specifier) => {
                         for spec in &d.specifiers {
+                            if entry.typescript && spec.export_kind.is_type() {
+                                continue;
+                            }
                             add_export(
                                 entry,
                                 spec.exported.name().as_str(),
@@ -540,8 +591,22 @@ fn link(
                 },
                 Statement::ExportNamedDeclaration(d) => {
                     for spec in &d.specifiers {
+                        if entry.typescript && spec.export_kind.is_type() {
+                            continue;
+                        }
                         let local = spec.local.name().as_str();
-                        if !root_bindings.is_some_and(|b| b.contains_key(local)) {
+                        let defined =
+                            root_bindings
+                                .and_then(|b| b.get(local))
+                                .is_some_and(|&sym| {
+                                    if !entry.typescript {
+                                        return true;
+                                    }
+                                    let flags = scoping.symbol_flags(sym);
+                                    !flags.contains(oxc_syntax::symbol::SymbolFlags::TypeImport)
+                                        && (!flags.is_type() || flags.is_value())
+                                });
+                        if !defined {
                             return Err(diag(
                                 DiagnosticKind::ParseError,
                                 format!(
@@ -590,6 +655,7 @@ fn link(
             name: entry.name,
             host: entry.host,
             is_entry: parsed.is_entry,
+            typescript: entry.typescript,
             source_imports,
             exports,
         };
@@ -620,6 +686,7 @@ fn link(
             code: entry.code.to_owned(),
             host: entry.host,
             internal: false,
+            typescript: entry.typescript,
         });
         exported_names.push(seen_exports);
     }
@@ -632,6 +699,7 @@ fn resolve_target<'a>(
     from: SourceEntry<'a>,
     specifier: &'a str,
     offset: u32,
+    program_typescript: bool,
     input_map: &FxHashMap<&'a str, SourceEntry<'a>>,
     runtime_modules: &'a [(String, Module)],
 ) -> Result<DepTarget<'a>, Diagnostic> {
@@ -688,6 +756,7 @@ fn resolve_target<'a>(
                 code,
                 host,
                 internal,
+                typescript,
             } => {
                 check_internal(*internal)?;
                 // The name it is registered by: `node:x` and `x` are one module, which runs once.
@@ -696,6 +765,8 @@ fn resolve_target<'a>(
                     code: code.as_str(),
                     host: *host,
                     internal: *internal,
+                    typescript: typescript.unwrap_or_else(|| is_ts_name(specifier))
+                        || program_typescript,
                 }))
             }
         };
