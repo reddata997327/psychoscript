@@ -73,6 +73,7 @@ Only Rust has:
 - Regular expressions the run's limits stop: a search stops at `timeout_ms` or `slice_ms`, whatever it spends its time on, and so does the parse of a pattern (see Design, and Known issues for the rest of a compile); the reference's, its host engine's, can't be interrupted.
 - A cap on a regular expression's pattern: [`Limits::max_regex_pattern_length`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), in UTF-16 code units; a longer pattern is a `SyntaxError` where the program makes it. By default 64 KiB for a run with `timeout_ms` or `slice_ms`, and none for a run without.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
+- Owned runs that stay on the calling thread: [`Runtime`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs) clones cheaply, [`Program`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/program.rs) holds a clone so it is `'static`, and `Runtime::offload(false)` keeps a run driven as a future on the thread that polls it, without starting a worker thread, so CPU time counts there.
 - Locations and call stacks on budget stops and diagnostics: [`Diagnostic::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) and [`Diagnostic::stack`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) carry the line and caller frames where `SliceExceeded`, `TimeoutExceeded`, `MemoryLimitExceeded`, and uncaught errors stopped (respecting `Runtime::program_lines`).
 
 Only TypeScript has:
@@ -167,7 +168,8 @@ Known differences:
 ## Design
 
 - **Threading:** a run stays on the thread that drives it; as a future, compute past 1 ms moves to a worker of the
-  run's own while host code is always handed back to the executor, in the same order. On wasm32, without threads, the
+  run's own (unless `Runtime::offload(false)` keeps it on the calling thread) while host code is always handed back to
+  the executor, in the same order. On wasm32, without threads, the
   run yields to its executor there instead, and a thread can't wait: a synchronous run waiting on host work that
   isn't ready, or a sync host function's `Returned::Block` work, ends in an `ExecutionFailure` saying so.
 - **Regular expressions:** when `timeout_ms` or `slice_ms` is set, a search counts its steps (`regress` counts
