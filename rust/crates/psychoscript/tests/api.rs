@@ -541,3 +541,44 @@ fn a_cycle_is_refused_however_the_value_got_inside_its_container() {
     );
     assert_eq!(outcome.result.unwrap(), json!([]));
 }
+
+// What the inline property read leaves to the full read (an accessor a built-in serves, a getter, a sparse array's
+// length), and what a small spread copies as any spread does (a symbol key, more than 8 properties, over an accessor).
+#[test]
+fn small_object_fast_paths_preserve_edge_cases() {
+    let outcome = run(
+        &Runtime::make(),
+        r#"const t = (f) => { try { return f() } catch (e) { return e.name } }
+        const proto = { get v() { return "getter" } }
+        const own = Object.create(proto, { v: { value: "own" } })
+        const sparse = []
+        sparse[4000000000] = 1
+        const sym = Symbol.iterator
+        const spreadSym = { ...{ a: 1, [sym]: 99, 2: "two", 0: "zero" } }
+        const spreadBig = { x: 0, ...{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 } }
+        const overAccessor = { get y() { return 10 }, ...{ y: 20, z: 30 } }
+        return [
+            t(() => Map.prototype.size), t(() => Symbol.prototype.description),
+            own.v, Object.create(proto).v, { get g() { return this.k }, k: 7 }.g,
+            [1, 2, 3].length, sparse.length,
+            overAccessor.y, overAccessor.z, Object.keys(spreadSym), spreadSym[sym], Object.keys(spreadBig).length,
+        ]"#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            "TypeError",
+            "TypeError",
+            "own",
+            "getter",
+            7,
+            3,
+            4000000001u64,
+            20,
+            30,
+            ["0", "2", "a"],
+            99,
+            10
+        ])
+    );
+}
