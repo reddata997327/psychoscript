@@ -216,6 +216,24 @@ fn diag(
     }
 }
 
+/// What a module's compile refuses, as a diagnostic: unsupported syntax with the suggestion a single source's has
+/// (`run::compile_diagnostic`). What its parse, the TypeScript erasure or the linker itself (`export *`) refuses
+/// has none, as in the reference.
+fn compile_diag(e: compiler::CompileError, entry: &SourceEntry<'_>) -> Diagnostic {
+    let unsupported = e.kind == DiagnosticKind::UnsupportedSyntax;
+    let mut d = diag(
+        e.kind,
+        e.message,
+        Some(entry.name),
+        Some(entry.code),
+        e.offset,
+    );
+    if unsupported {
+        d.suggestions.push(crate::compiler::SUPPORTED_SYNTAX.into());
+    }
+    d
+}
+
 /// Parses, links, and compiles a multi-module program into one `Program`.
 pub(crate) fn compile_linked(
     input: &Sources,
@@ -680,15 +698,7 @@ fn link(
             semantic.semantic.nodes(),
             &info,
         )
-        .map_err(|e| {
-            diag(
-                e.kind,
-                e.message,
-                Some(entry.name),
-                Some(entry.code),
-                e.offset,
-            )
-        })?;
+        .map_err(|e| compile_diag(e, &entry))?;
         mod_protos.push(body_proto);
         sources_meta.push(SourceMeta {
             name: Some(Arc::from(entry.name)),
