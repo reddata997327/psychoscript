@@ -146,12 +146,13 @@ pub fn compile_input(
     input: ProgramSource<'_>,
     typescript: bool,
     modules: &[(String, Module)],
+    max_source_bytes: usize,
 ) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
     match input {
         ProgramSource::Single(code) => {
-            let program =
-                compile(code, typescript, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
+            let program = compile(code, typescript, &mut atoms, max_source_bytes)
+                .map_err(|e| compile_diagnostic(code, e))?;
             let code_arc: Arc<str> = Arc::from(code);
             Ok(Compiled(Arc::new(CompiledProgram {
                 code: code_arc.clone(),
@@ -161,8 +162,13 @@ pub fn compile_input(
             })))
         }
         ProgramSource::Linked(sources) => {
-            let (program, used) =
-                crate::link::compile_linked(sources, typescript, modules, &mut atoms)?;
+            let (program, used) = crate::link::compile_linked(
+                sources,
+                typescript,
+                modules,
+                &mut atoms,
+                max_source_bytes,
+            )?;
             let compiled_source = CompiledSource::Linked {
                 entry: sources.entry.clone(),
                 sources: used,
@@ -204,7 +210,19 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// Compiles on the caller's thread when the program's syntax is shallow enough to compile within the run's stack
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
 /// more native stack for deep syntax, so only compiling moves.
-pub fn compile(code: &str, typescript: bool, atoms: &mut Strings) -> Result<Program, CompileError> {
+pub fn compile(
+    code: &str,
+    typescript: bool,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+) -> Result<Program, CompileError> {
+    if code.len() > max_source_bytes {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {max_source_bytes} bytes."),
+            offset: None,
+        });
+    }
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let short = code.len().saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
     let levels = match short {
@@ -291,7 +309,12 @@ pub fn start(
         ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, options.typescript, &mut atoms) {
+            match compile(
+                code,
+                options.typescript,
+                &mut atoms,
+                setup.limits.source_limit(),
+            ) {
                 Ok(p) => {
                     let arc: Arc<str> = Arc::from(code);
                     (
@@ -311,6 +334,7 @@ pub fn start(
                 options.typescript,
                 &setup.modules,
                 &mut atoms,
+                setup.limits.source_limit(),
             ) {
                 Ok((p, used)) => {
                     let cs = CompiledSource::Linked {
@@ -372,9 +396,10 @@ pub fn start_for_resume(
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let setup = rt.setup();
     let mut atoms = Strings::fresh();
+    // The run that saved the state accepted its source: it compiles again whatever its size.
     let (code, compiled_source, mut program) = match restored.source {
         crate::snapshot::RestoredSource::Single(code, typescript) => {
-            let program = compile(&code, typescript, &mut atoms).map_err(|_| {
+            let program = compile(&code, typescript, &mut atoms, code.len()).map_err(|_| {
                 crate::snapshot::SnapshotError::new(
                     "Source main does not compile in this build, so it can't resume.",
                 )
@@ -392,14 +417,13 @@ pub fn start_for_resume(
                 sources,
             };
             let (program, used) =
-                crate::link::compile_linked(&input, false, &setup.modules, &mut atoms).map_err(
-                    |e| {
+                crate::link::compile_linked(&input, false, &setup.modules, &mut atoms, usize::MAX)
+                    .map_err(|e| {
                         crate::snapshot::SnapshotError::new(format!(
                             "A saved module no longer compiles in this build: {}",
                             e.message_lossy()
                         ))
-                    },
-                )?;
+                    })?;
             let cs = CompiledSource::Linked {
                 entry,
                 sources: used,

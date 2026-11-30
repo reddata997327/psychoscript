@@ -36,8 +36,9 @@ type R<T> = Result<T, CompileError>;
 
 /// Deepest syntactic nesting a program may have; it bounds the recursion of analysis and compilation.
 const MAX_NESTING: u32 = 2_000;
-/// Largest program accepted, which bounds the parser's own recursion.
-pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// The largest program accepted when [`Limits::max_source_bytes`](crate::Limits::max_source_bytes) is `None`
+/// (256 KiB); `run::compile` refuses a larger one, which bounds the parser's own recursion.
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 pub fn compile(source: &str, typescript: bool, atoms: &mut Strings) -> R<Program> {
     compile_as(source, typescript, atoms, false)
@@ -120,13 +121,6 @@ fn compile_in(
     atoms: &mut Strings,
     internal: bool,
 ) -> R<Program> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(CompileError {
-            kind: DiagnosticKind::ParseError,
-            message: format!("Program is larger than {MAX_SOURCE_BYTES} bytes."),
-            offset: None,
-        });
-    }
     if source.trim().is_empty() {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
@@ -284,13 +278,6 @@ pub(crate) fn parse_module<'a>(
     is_entry: bool,
     typescript: bool,
 ) -> R<oxc_ast::ast::Program<'a>> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(CompileError {
-            kind: DiagnosticKind::ParseError,
-            message: format!("Program is larger than {MAX_SOURCE_BYTES} bytes."),
-            offset: None,
-        });
-    }
     let st = if typescript {
         SourceType::ts().with_module(true)
     } else {

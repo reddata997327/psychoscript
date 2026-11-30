@@ -426,6 +426,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
+    // The run accepted its source when it started: it compiles again whatever its size.
     let program = compile_for_snapshot(
         c.source,
         &vm.host.modules,
@@ -1037,14 +1038,15 @@ fn compile_for_snapshot(
 ) -> R<crate::bytecode::Program> {
     match source {
         crate::run::CompiledSource::Single(code, typescript) => {
-            crate::run::compile(code, *typescript, atoms).map_err(|e| SnapshotError::new(e.message))
+            crate::run::compile(code, *typescript, atoms, code.len())
+                .map_err(|e| SnapshotError::new(e.message))
         }
         crate::run::CompiledSource::Linked { entry, sources } => {
             let input = crate::Sources {
                 entry: entry.clone(),
                 sources: sources.clone(),
             };
-            crate::link::compile_linked(&input, false, modules, atoms)
+            crate::link::compile_linked(&input, false, modules, atoms, usize::MAX)
                 .map(|(p, _)| p)
                 .map_err(|e| SnapshotError::new(e.message_lossy()))
         }
@@ -2363,6 +2365,8 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
                         .ok_or_else(|| invalid("the value string byte limit is out of range."))?,
                 ),
             },
+            // Not saved: it bounds the source a run starts from, and a state brings its own.
+            max_source_bytes: None,
         },
         active_ms: field(budget, "activeMs")?.as_u64().unwrap_or(0),
     })

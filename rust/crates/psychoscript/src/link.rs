@@ -222,10 +222,24 @@ pub(crate) fn compile_linked(
     program_typescript: bool,
     runtime_modules: &[(String, Module)],
     atoms: &mut Strings,
+    max_source_bytes: usize,
 ) -> Result<(Program, Vec<Source>), Diagnostic> {
+    let total: usize = input
+        .sources
+        .iter()
+        .fold(0, |acc, f| acc.saturating_add(f.code.len()));
+    if total > max_source_bytes {
+        return Err(diag(
+            DiagnosticKind::ParseError,
+            format!("Program is larger than {max_source_bytes} bytes."),
+            None,
+            None,
+            None,
+        ));
+    }
     // The stack a single source gets (`run::compile`), for each source the program may be linked from, its own and
     // the runtime's, imported or not: one thread parses and compiles them all, so it has the stack the deepest of
-    // them needs. A source the parser refuses for its size needs none.
+    // them needs.
     let own = input
         .sources
         .iter()
@@ -241,7 +255,6 @@ pub(crate) fn compile_linked(
     });
     let levels = own
         .chain(runtime)
-        .filter(|(code, _)| code.len() <= compiler::MAX_SOURCE_BYTES)
         .map(|(code, typescript)| crate::nesting::bound(code, typescript || program_typescript))
         .max()
         .unwrap_or(0);

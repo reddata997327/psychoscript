@@ -33,6 +33,13 @@ pub struct Limits {
     /// it, as it is copied; the other typed arrays are lent to the host, not copied, and count nothing. `None` (the
     /// default) is no limit.
     pub max_value_string_bytes: Option<usize>,
+    /// The most bytes of source code [`Runtime::compile`](crate::Runtime::compile) and
+    /// [`Runtime::execute`](crate::Runtime::execute) accept, counted over all of a linked program's
+    /// [`Sources`](crate::Sources) together; `None` (the default) is
+    /// [`DEFAULT_MAX_SOURCE_BYTES`](crate::DEFAULT_MAX_SOURCE_BYTES) (256 KiB). It bounds what compiling can cost:
+    /// the parser recurses once a level of syntax, a source nests no deeper than it has bytes, and the stack for it is
+    /// made to fit. A single source nested past 65,536 levels is refused before it is parsed, whatever this is.
+    pub max_source_bytes: Option<usize>,
     /// What `timeout_ms` and `slice_ms` count; [`Clock::Wall`] by default.
     pub clock: Clock,
     /// The longest a run may compute without awaiting the host: from its start or resume, or from when a host call it
@@ -42,6 +49,13 @@ pub struct Limits {
     /// calls are left out as for the timeout: with them, it may use ten times the slice. `None` (the default) is no
     /// limit.
     pub slice_ms: Option<u64>,
+}
+
+impl Limits {
+    pub(crate) fn source_limit(&self) -> usize {
+        self.max_source_bytes
+            .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES)
+    }
 }
 
 /// What a run's `timeout_ms` and `slice_ms` count.
