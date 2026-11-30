@@ -258,6 +258,7 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             true => vm.namespace_names(id)?,
             false => vm.own_keys(id),
         };
+        vm.check_work(keys.len())?;
         let items = keys
             .into_iter()
             .map(|k| Value::Str(vm.atoms.atom_str(k)))
@@ -280,10 +281,9 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     ) {
         return r;
     }
-    let items = entries_of(vm, "Object.values(...)", &arg(args, 0))?
-        .into_iter()
-        .map(|(_, v)| v)
-        .collect();
+    let pairs = entries_of(vm, "Object.values(...)", &arg(args, 0))?;
+    vm.check_work(pairs.len())?;
+    let items = pairs.into_iter().map(|(_, v)| v).collect();
     Ok(vm.new_array(items))
 }
 
@@ -297,10 +297,11 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         return r;
     }
     let pairs = entries_of(vm, "Object.entries(...)", &arg(args, 0))?;
-    let items = pairs
-        .into_iter()
-        .map(|(k, v)| vm.new_array(vec![k, v]))
-        .collect();
+    let mut items = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        vm.check_work(1)?;
+        items.push(vm.new_array(vec![k, v]));
+    }
     Ok(vm.new_array(items))
 }
 
@@ -346,10 +347,12 @@ fn assign_sources(vm: &mut Vm, t: Id, args: &[Value]) -> Result<(), Value> {
         }
         if let Value::Obj(s) = src {
             let mut entries = vm.own_entries(*s);
+            vm.check_work(0)?;
             entries.extend(vm.own_symbol_entries(*s));
             // The reference sets the fields as they are, on a promise too.
             let promise = vm.is_promise(t);
             for (k, v) in entries {
+                vm.check_work(1)?;
                 vm.reject_circular(t, &v, "Object.assign result")?;
                 if promise {
                     vm.define(t, k, v);
@@ -1136,7 +1139,10 @@ pub fn array_like(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     if let Kind::Array(_) = &vm.heap[*id as usize].kind {
         vm.densify(*id)?;
         if let Kind::Array(items) = &vm.heap[*id as usize].kind {
-            return Ok(crate::ops::without_holes(items));
+            let list = crate::ops::without_holes(items);
+            // The list is copied here, onto the stack by the call, and into its `arguments`.
+            vm.check_work(list.len().saturating_mul(4))?;
+            return Ok(list);
         }
     }
     let lk = vm.names.length;
@@ -1146,6 +1152,7 @@ pub fn array_like(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         out.push(vm.get_elem(v, &Value::Num(i as f64))?);
+        vm.check_work(16)?;
     }
     Ok(out)
 }
@@ -1565,7 +1572,7 @@ pub(crate) fn revive_step(
             } else if let Value::Obj(id) = val {
                 vm.set_obj(id, k, nv)?;
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
             fr.set_index(vm, at(depth, L_I), i + 1);
             visited = true;
         }
@@ -2108,6 +2115,10 @@ fn parse_int(vm: &mut Vm, [text, radix]: [Value; 2]) -> Res {
             Some(d) => {
                 v = v * radix as f64 + d as f64;
                 any = true;
+                // No digit after this one changes the result, however many follow.
+                if v.is_infinite() {
+                    break;
+                }
             }
             None => break,
         }

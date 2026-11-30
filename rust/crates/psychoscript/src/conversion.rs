@@ -205,13 +205,25 @@ impl Vm {
                 // `join` converts each element, as the reference's bytecode calls it: an element that calls the
                 // program makes the array's conversion one that does (an array nested deeper than this is left
                 // inline, as one that holds itself would recurse).
-                let items = match &self.heap[*id as usize].kind {
-                    Kind::Array(items) if depth < 8 => items.clone(),
-                    _ => Vec::new(),
-                };
-                return items
-                    .iter()
-                    .any(|e| self.converts_by_call_at(e, Hint::String, depth + 1));
+                // Only an element that is an object can, and each is found in the array where it is: a copy of a large
+                // array to ask them from took tens of milliseconds, which no limit can cut.
+                let mut from = 0;
+                loop {
+                    let object = match &self.heap[*id as usize].kind {
+                        Kind::Array(items) if depth < 8 => items
+                            .iter()
+                            .enumerate()
+                            .skip(from)
+                            .find(|(_, e)| matches!(e, Value::Obj(_)))
+                            .map(|(i, e)| (i, *e)),
+                        _ => None,
+                    };
+                    let Some((i, e)) = object else { return false };
+                    if self.converts_by_call_at(&e, Hint::String, depth + 1) {
+                        return true;
+                    }
+                    from = i + 1;
+                }
             }
             self.is_callable(&f) && !matches!(&f, Value::Obj(m) if matches!(self.heap[*m as usize].kind, Kind::Native { .. }))
         })
@@ -939,7 +951,7 @@ fn push_listed(vm: &mut Vm, fr: Frame, p: Value, hint: usize) -> Result<(), Valu
     {
         out.push(p);
     }
-    crate::builtins::fuel::step(vm);
+    crate::builtins::fuel::step(vm)?;
     let i = fr.index(vm, LIST_I);
     fr.set_index(vm, LIST_I, i + 1);
     Ok(())

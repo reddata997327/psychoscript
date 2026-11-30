@@ -379,6 +379,8 @@ pub(crate) struct Meter {
     /// Whether the native called last stands for a call of the reference's bytecode, which spends fifty on it: see
     /// `fuel::Conversions`.
     pub counted: bool,
+    /// Units of O(N) native work charged since the last time check (used only when a time limit is active).
+    pub native_work: u32,
 }
 
 impl RunHost {
@@ -426,6 +428,7 @@ impl RunHost {
                 fuel: crate::vm::FUEL,
                 bytecode: false,
                 counted: false,
+                native_work: 0,
             },
         }
     }
@@ -925,6 +928,12 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
             }
             crate::accessors::WithReads::Prefetch(missing) => return Err(vm.prefetch(missing)),
         };
+    // A time limit that ran out while the arguments were read may have cut their keys short (`Vm::own_keys`): the
+    // host is not called with them.
+    if vm.fatal.is_some() {
+        vm.lends.clear();
+        return Err(Value::Undef);
+    }
     // What the arguments can't cross fails at the call, as the reference locates it.
     let crossed = match crossed {
         Err(e) => {

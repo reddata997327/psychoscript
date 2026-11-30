@@ -43,10 +43,15 @@ pub fn native(vm: &mut Vm) {
     vm.fuel(NATIVE);
 }
 
-/// One loop iteration ended at its back-edge.
+/// One loop iteration ended at its back-edge. It fails once a limit has ended the run, so that a built-in's own
+/// loop stops there and not at its last item.
 #[inline]
-pub fn step(vm: &mut Vm) {
+pub fn step(vm: &mut Vm) -> Result<(), Value> {
     vm.fuel_step();
+    match vm.fatal {
+        None => Ok(()),
+        Some(_) => Err(Value::Undef),
+    }
 }
 
 /// A native built-in (`Array.from`, `sort`) handing its work on to a prelude function: its own call, then the
@@ -83,7 +88,7 @@ impl Conversions {
             return Ok(());
         }
         if self.requested {
-            step(vm);
+            let _ = step(vm);
         } else {
             self.requested = true;
             if vm.host.meter.counted {
@@ -109,7 +114,7 @@ impl Conversions {
                     _ => Value::Num(vm.number_of(v)?),
                 };
             }
-            step(vm);
+            let _ = step(vm);
         }
         Ok(())
     }
@@ -191,7 +196,7 @@ pub fn for_of(vm: &mut Vm, source: &Value) -> Result<Vec<Value>, Value> {
     let mut values = Vec::new();
     while let Some(x) = vm.iter_step_with(&it, next)? {
         values.push(x);
-        step(vm);
+        let _ = step(vm);
     }
     Ok(values)
 }

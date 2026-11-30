@@ -257,6 +257,7 @@ fn string_from_char_code(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Re
     // Each argument converts without consulting its own methods (the reference's `coerceToNumber`).
     let mut units = Vec::with_capacity(args.len());
     for a in args {
+        vm.check_work(1)?;
         units.push((to_uint32(super::builtin_number(vm, a)?) & 0xffff) as u16);
     }
     Ok(Value::Str(vm.atoms.alloc_units(&units)))
@@ -269,7 +270,10 @@ fn string_raw(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         let mut out = String::new();
         for p in parts {
             let t = vm.string_of(p)?;
-            out.push_str(vm.text(t));
+            let text = vm.text(t);
+            let len = text.len();
+            out.push_str(text);
+            vm.check_work(len.max(1))?;
         }
         if out.encode_utf16().count() > MAX_STRING_LEN {
             return Err(vm.range_error("Invalid string length"));
@@ -314,6 +318,7 @@ fn raw_parts(vm: &mut Vm, args: &[Value]) -> Result<Vec<Value>, Value> {
     let count = count as usize;
     let mut parts = Vec::with_capacity(count * 2);
     for i in 0..count {
+        vm.check_work(1)?;
         parts.push(vm.get_elem(&raw, &Value::Num(i as f64))?);
         if i + 1 < count && i + 1 < args.len() {
             parts.push(args[i + 1]);
@@ -326,6 +331,7 @@ fn string_from_code_point(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> R
     // Each argument converts without consulting its own methods (the reference's `coerceToNumber`).
     let mut out = String::new();
     for a in args {
+        vm.check_work(1)?;
         let n = super::builtin_number(vm, a)?;
         match char::from_u32(n as u32) {
             Some(c) if n.fract() == 0.0 && n >= 0.0 => out.push(c),
@@ -459,8 +465,9 @@ fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         &[Hint::String, Hint::Number],
         |vm, _, s, args| {
             let n = arg_str(vm, "indexOf", args, 0)?;
-            let len = vm.atoms.sref(s).len16() as f64;
-            let from = pos_arg(vm, "indexOf", args, 1)?.clamp(0.0, len) as usize;
+            let len = vm.atoms.sref(s).len16();
+            vm.check_work(len)?;
+            let from = pos_arg(vm, "indexOf", args, 1)?.clamp(0.0, len as f64) as usize;
             let r = find16(vm.atoms.sref(s), vm.atoms.sref(n), from);
             Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
         },
@@ -476,6 +483,7 @@ fn s_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
         &[Hint::String, Hint::Number],
         |vm, _, s, args| {
             let n = arg_str(vm, "lastIndexOf", args, 0)?;
+            vm.check_work(vm.atoms.sref(s).len16())?;
             let pos = {
                 let v = data_arg(vm, "lastIndexOf", args, 1)?;
                 vm.number_of(&v)?
@@ -507,8 +515,9 @@ fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let listed = &args[..args.len().min(2)];
         let args = c.converted(vm, &[Hint::String, Hint::Number], listed, false)?;
         let n = arg_str(vm, "includes", &args, 0)?;
-        let len = vm.atoms.sref(s).len16() as f64;
-        let from = pos_arg(vm, "includes", &args, 1)?.clamp(0.0, len) as usize;
+        let len = vm.atoms.sref(s).len16();
+        vm.check_work(len)?;
+        let from = pos_arg(vm, "includes", &args, 1)?.clamp(0.0, len as f64) as usize;
         Ok(Value::Bool(
             find16(vm.atoms.sref(s), vm.atoms.sref(n), from).is_some(),
         ))
@@ -545,8 +554,13 @@ fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             Value::Undef => len,
             v => to_integer(vm.number_of(&v)?).clamp(0.0, len as f64) as usize,
         };
-        let h = vm.atoms.sref(s).utf16();
-        let n = vm.atoms.sref(n).utf16();
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(n));
+        // ASCII text is its code units: no copy of either string is made to compare them.
+        if h.ascii && n.ascii {
+            let (h, n) = (h.s.as_bytes(), n.s.as_bytes());
+            return Ok(Value::Bool(end >= n.len() && h[end - n.len()..end] == *n));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
         Ok(Value::Bool(
             end >= n.len() && h[end - n.len()..end] == n[..],
         ))
@@ -618,6 +632,8 @@ fn s_substr(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn map_text(vm: &mut Vm, callee: Id, this: &Value, f: fn(&str) -> String) -> Res {
     simple(vm, callee, *this, &[], &[], |vm, _, s, _| {
+        let len = vm.text(s).len();
+        vm.check_work(len)?;
         let out = f(vm.text(s));
         Ok(vm.string_val(out))
     })
@@ -674,12 +690,18 @@ fn pad(vm: &mut Vm, callee: Id, this: Value, args: &[Value], at_start: bool) -> 
                 return Ok(Value::Str(s));
             }
             let need = target as usize - len;
-            let padding: Vec<u16> = crate::strings::units_of(&fill)
-                .into_iter()
-                .cycle()
-                .take(need)
-                .collect();
-            let padding = crate::strings::from_units(&padding);
+            vm.check_work(need)?;
+            let units = crate::strings::units_of(&fill);
+            let padding = if crate::strings::has_mark(&fill) {
+                let padding: Vec<u16> = units.into_iter().cycle().take(need).collect();
+                crate::strings::from_units(&padding)
+            } else {
+                // Well-formed text repeats as text, at the speed of a copy; only the last, partial fill is cut by
+                // code units.
+                let mut padding = fill.repeat(need / units.len());
+                padding.push_str(&crate::strings::from_units(&units[..need % units.len()]));
+                padding
+            };
             let out = if at_start {
                 padding + vm.text(s)
             } else {
@@ -707,10 +729,13 @@ fn s_repeat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             return Err(vm.range_error("String.repeat expects a finite non-negative count."));
         }
         let n = n.trunc();
-        if vm.text(s).len() as f64 * n > MAX_STRING_LEN as f64 {
+        let piece_len = vm.text(s).len();
+        if piece_len as f64 * n > MAX_STRING_LEN as f64 {
             return Err(vm.range_error("Invalid string length"));
         }
-        let out = vm.text(s).repeat(n as usize);
+        let count = n as usize;
+        vm.check_work(piece_len * count)?;
+        let out = vm.text(s).repeat(count);
         Ok(vm.string_val(out))
     })
 }
@@ -751,13 +776,20 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
             let sep = arg_str(vm, "split", &listed[1..], 0)?;
             if vm.text(sep).is_empty() {
                 let units = vm.atoms.sref(s).utf16();
-                units.iter().take(limit).map(|c| vm.char_str(*c)).collect()
+                let take = units.len().min(limit);
+                let mut pieces = Vec::with_capacity(take.min(Vm::NATIVE_WORK_CHUNK));
+                for &c in units.iter().take(take) {
+                    vm.check_work(1)?;
+                    pieces.push(vm.char_str(c));
+                }
+                pieces
             } else if vm.atoms.is_wtf(s) || vm.atoms.is_wtf(sep) {
                 // A separator can cut a pair, so carriers split by code units.
                 let (h, n) = (vm.atoms.sref(s).utf16(), vm.atoms.sref(sep).utf16());
                 let mut pieces = Vec::new();
                 let (mut start, mut i) = (0, 0);
                 while pieces.len() < limit && i + n.len() <= h.len() {
+                    vm.check_work(1)?;
                     if h[i..i + n.len()] == n[..] {
                         pieces.push(h[start..i].to_vec());
                         i += n.len();
@@ -769,10 +801,12 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 if pieces.len() < limit {
                     pieces.push(h[start..].to_vec());
                 }
-                pieces
-                    .iter()
-                    .map(|p| Value::Str(vm.atoms.alloc_units(p)))
-                    .collect()
+                let mut vals = Vec::with_capacity(pieces.len());
+                for p in &pieces {
+                    vm.check_work(p.len().max(1))?;
+                    vals.push(Value::Str(vm.atoms.alloc_units(p)));
+                }
+                vals
             } else {
                 // One copy of the text and one searcher for the separator, then each piece is a short string.
                 let (text, sep) = (vm.text(s).to_owned(), vm.text(sep).to_owned());
@@ -781,7 +815,9 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 let mut from = 0;
                 while pieces.len() < limit {
                     let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
-                    pieces.push(vm.string_of_str(&text[from..at.unwrap_or(text.len())]));
+                    let end = at.unwrap_or(text.len());
+                    vm.check_work((end - from).max(1))?;
+                    pieces.push(vm.string_of_str(&text[from..end]));
                     match at {
                         Some(at) => from = at + sep.len(),
                         None => break,
@@ -882,7 +918,10 @@ fn replace_in(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value], all: b
     let mut positions = Vec::new();
     if needle.is_empty() {
         if all {
-            positions.extend(subject.char_indices().map(|(i, _)| i));
+            for (i, _) in subject.char_indices() {
+                vm.check_work(1)?;
+                positions.push(i);
+            }
             positions.push(subject.len());
         } else {
             positions.push(0);
@@ -890,12 +929,14 @@ fn replace_in(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value], all: b
     } else {
         let mut from = 0;
         while let Some(i) = find_text(&subject[from..], &needle) {
+            vm.check_work((i + needle.len()).max(1))?;
             positions.push(from + i);
             from += i + needle.len();
             if !all {
                 break;
             }
         }
+        vm.check_work(subject.len().saturating_sub(from))?;
     }
     // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
     if callable {
@@ -923,10 +964,12 @@ fn replace_in(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value], all: b
     let mut out = String::new();
     let mut last = 0;
     for pos in positions {
+        let before = out.len();
         out.push_str(&subject[last..pos]);
         if let Some(t) = &template {
             out.push_str(&expand_replacement(t, &needle, pos, &subject));
         }
+        vm.check_work((out.len() - before).max(1))?;
         last = pos + needle.len();
     }
     out.push_str(&subject[last..]);
@@ -1007,7 +1050,7 @@ pub(crate) fn replace_with_step(
             }
             let r = vm.string_of(&r)?;
             super::fuel::native(vm);
-            super::fuel::step(vm);
+            super::fuel::step(vm)?;
             append(vm, Value::Str(r));
             if matches!(fr.get(vm, REP_CHECK), Value::Bool(true))
                 && let Value::Str(o) = fr.get(vm, REP_OUT)
@@ -1162,9 +1205,13 @@ fn s_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         let args = c.converted(vm, &[Hint::String], args, false)?;
         let mut out = vm.text(s).to_owned();
+        vm.check_work(out.len())?;
         for i in 0..args.len() {
             let t = arg_str(vm, "concat", &args, i)?;
-            out.push_str(vm.text(t));
+            let piece = vm.text(t);
+            let len = piece.len();
+            out.push_str(piece);
+            vm.check_work(len.max(1))?;
         }
         Ok(vm.string_val(out))
     })
@@ -1304,21 +1351,32 @@ fn normalize(vm: &mut Vm, s: StrId, args: &[Value]) -> Res {
             vm.text(f).to_owned()
         }
     };
-    let text = vm.text(s);
-    let out: String = match form.as_str() {
-        "NFC" => text.nfc().collect(),
-        "NFD" => text.nfd().collect(),
-        "NFKC" => text.nfkc().collect(),
-        "NFKD" => text.nfkd().collect(),
-        _ => {
-            let mut q = String::new();
-            crate::convert::quote(&mut q, &form);
-            return Err(vm.range_error(&format!(
-                "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {q})."
-            )));
+    if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        let mut q = String::new();
+        crate::convert::quote(&mut q, &form);
+        return Err(vm.range_error(&format!(
+            "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {q})."
+        )));
+    }
+    let text = vm.text(s).to_owned();
+    let collect = |vm: &mut Vm, it: &mut dyn Iterator<Item = char>| -> Result<String, Value> {
+        if !vm.has_time_limit() {
+            return Ok(it.collect());
         }
+        let mut buf = String::with_capacity(text.len().min(Vm::NATIVE_WORK_CHUNK));
+        for ch in it {
+            vm.check_work(1)?;
+            buf.push(ch);
+        }
+        Ok(buf)
     };
-    if out == text {
+    let out = match form.as_str() {
+        "NFC" => collect(vm, &mut text.nfc())?,
+        "NFD" => collect(vm, &mut text.nfd())?,
+        "NFKC" => collect(vm, &mut text.nfkc())?,
+        _ => collect(vm, &mut text.nfkd())?,
+    };
+    if out == vm.text(s) {
         return Ok(Value::Str(s));
     }
     Ok(vm.string_val(out))
@@ -1332,6 +1390,8 @@ fn s_is_well_formed(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
 
 fn s_to_well_formed(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[], |vm, _, s, _| {
+        let len = vm.text(s).len();
+        vm.check_work(len)?;
         if vm.atoms.sref(s).well_formed() {
             return Ok(Value::Str(s));
         }
@@ -1716,6 +1776,7 @@ fn m_imul(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn m_max(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     fuel::with_primitive_list(vm, &[Hint::Number], args, false, |vm, args| {
+        vm.check_work(args.len())?;
         let mut r = f64::NEG_INFINITY;
         for a in args {
             let x = vm.number_of(a)?;
@@ -1731,6 +1792,7 @@ fn m_max(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn m_min(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     fuel::with_primitive_list(vm, &[Hint::Number], args, false, |vm, args| {
+        vm.check_work(args.len())?;
         let mut r = f64::INFINITY;
         for a in args {
             let x = vm.number_of(a)?;

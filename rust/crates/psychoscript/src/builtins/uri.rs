@@ -20,16 +20,20 @@ pub fn setup(vm: &mut Vm) {
 }
 
 /// Percent-encodes `s` as UTF-8, or fails on a lone surrogate, which has no UTF-8 form.
-fn encode(s: &str, keep: &str) -> Option<String> {
+fn encode(vm: &mut Vm, s: &str, keep: &str) -> Result<Option<String>, Value> {
     let decoded;
     let s = if crate::strings::has_mark(s) {
-        decoded = String::from_utf16(&crate::strings::units_of(s)).ok()?;
+        let Ok(d) = String::from_utf16(&crate::strings::units_of(s)) else {
+            return Ok(None);
+        };
+        decoded = d;
         &decoded
     } else {
         s
     };
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(Vm::NATIVE_WORK_CHUNK));
     for c in s.chars() {
+        vm.check_work(1)?;
         if c.is_ascii_alphanumeric() || keep.contains(c) {
             out.push(c);
         } else {
@@ -39,7 +43,7 @@ fn encode(s: &str, keep: &str) -> Option<String> {
             }
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn hex(b: &[u8], i: usize) -> Option<u8> {
@@ -52,17 +56,20 @@ fn hex(b: &[u8], i: usize) -> Option<u8> {
 }
 
 /// Decodes `%XX` escapes as UTF-8, leaving escapes of the `reserved` characters as they are.
-fn decode(s: &str, reserved: &str) -> Option<String> {
+fn decode(vm: &mut Vm, s: &str, reserved: &str) -> Result<Option<String>, Value> {
     let b = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut out: Vec<u8> = Vec::with_capacity(b.len().min(Vm::NATIVE_WORK_CHUNK));
     let mut i = 0;
     while i < b.len() {
+        vm.check_work(1)?;
         if b[i] != b'%' {
             out.push(b[i]);
             i += 1;
             continue;
         }
-        let lead = hex(b, i)?;
+        let Some(lead) = hex(b, i) else {
+            return Ok(None);
+        };
         if lead < 0x80 {
             if reserved.contains(lead as char) {
                 out.extend_from_slice(&b[i..i + 3]);
@@ -76,20 +83,24 @@ fn decode(s: &str, reserved: &str) -> Option<String> {
             0xc0..=0xdf => 2,
             0xe0..=0xef => 3,
             0xf0..=0xf7 => 4,
-            _ => return None,
+            _ => return Ok(None),
         };
         let mut seq = vec![lead];
         let mut j = i + 3;
         for _ in 1..n {
-            let c = hex(b, j)?;
+            let Some(c) = hex(b, j) else {
+                return Ok(None);
+            };
             if c & 0xc0 != 0x80 {
-                return None;
+                return Ok(None);
             }
             seq.push(c);
             j += 3;
         }
         // from_utf8 rejects overlong forms, surrogates and code points above U+10FFFF, as the spec does.
-        let ch = std::str::from_utf8(&seq).ok()?;
+        let Ok(ch) = std::str::from_utf8(&seq) else {
+            return Ok(None);
+        };
         out.extend_from_slice(ch.as_bytes());
         if ch == "\u{10FFFF}" {
             // The rest of the output is the input's text, so a decoded MARK is doubled to stay one.
@@ -97,16 +108,21 @@ fn decode(s: &str, reserved: &str) -> Option<String> {
         }
         i = j;
     }
-    String::from_utf8(out).ok()
+    Ok(String::from_utf8(out).ok())
 }
 
 fn input(vm: &mut Vm, args: &[Value]) -> Result<String, Value> {
     super::builtin_string(vm, &arg(args, 0))
 }
 
-fn run(vm: &mut Vm, args: &[Value], name: &str, f: impl Fn(&str) -> Option<String>) -> Res {
+fn run(
+    vm: &mut Vm,
+    args: &[Value],
+    name: &str,
+    f: impl Fn(&mut Vm, &str) -> Result<Option<String>, Value>,
+) -> Res {
     let s = input(vm, args)?;
-    match f(&s) {
+    match f(vm, &s)? {
         Some(out) => Ok(vm.string_val(out)),
         None => {
             let p = vm.realm.std.uri_error;
@@ -126,18 +142,20 @@ fn run(vm: &mut Vm, args: &[Value], name: &str, f: impl Fn(&str) -> Option<Strin
 
 fn encode_uri(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let keep = format!("{URI_RESERVED}{URI_MARKS}#");
-    run(vm, args, "encodeURI", |s| encode(s, &keep))
+    run(vm, args, "encodeURI", |vm, s| encode(vm, s, &keep))
 }
 
 fn encode_uri_component(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    run(vm, args, "encodeURIComponent", |s| encode(s, URI_MARKS))
+    run(vm, args, "encodeURIComponent", |vm, s| {
+        encode(vm, s, URI_MARKS)
+    })
 }
 
 fn decode_uri(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let reserved = format!("{URI_RESERVED}#");
-    run(vm, args, "decodeURI", |s| decode(s, &reserved))
+    run(vm, args, "decodeURI", |vm, s| decode(vm, s, &reserved))
 }
 
 fn decode_uri_component(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    run(vm, args, "decodeURIComponent", |s| decode(s, ""))
+    run(vm, args, "decodeURIComponent", |vm, s| decode(vm, s, ""))
 }

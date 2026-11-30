@@ -168,6 +168,9 @@ pub fn proto() -> FuncProto {
 }
 
 pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> Result<Step, Value> {
+    if vm.fatal.is_some() {
+        return Err(Value::Undef);
+    }
     let frame = Frame(base);
     match op {
         NativeOp::ArrayEach => crate::builtins::array::each_step(vm, frame, input),
@@ -672,7 +675,7 @@ pub fn for_of_step<C: ForOf>(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
         match flow.take() {
             None => {}
             Some(Err(e)) => return close::<C>(vm, fr, Err(e)),
-            Some(Ok(Flow::Next)) => crate::builtins::fuel::step(vm),
+            Some(Ok(Flow::Next)) => crate::builtins::fuel::step(vm)?,
             Some(Ok(Flow::Stop(v))) => return close::<C>(vm, fr, Ok(v)),
             Some(Ok(Flow::Call(step))) => {
                 fr.set_index(vm, LOOP_PHASE, BODY);
@@ -951,7 +954,7 @@ fn call_list_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     let mut k = fr.index(vm, LIST_K);
     match input {
         Input::Returned(_) => {
-            crate::builtins::fuel::step(vm);
+            crate::builtins::fuel::step(vm)?;
             k += 1;
             fr.set_index(vm, LIST_K, k);
         }

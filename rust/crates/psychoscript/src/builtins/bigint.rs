@@ -34,6 +34,10 @@ use crate::vm::{Res, Vm};
 /// Most bits a BigInt may have: past about a million, one multiplication, division or decimal conversion takes long.
 pub const MAX_BIGINT_BITS: u64 = 1 << 20;
 pub const TOO_BIG: &str = "Maximum BigInt size exceeded";
+/// The size past which a BigInt's decimal text is made in steps, and the decimal digits a step makes or reads: a
+/// step is then a few milliseconds at the cap (see `Vm::big_text_checked`, `Vm::parse_checked`).
+const LONG_BITS: u64 = 1 << 16;
+const DIGITS_STEP: usize = 4096;
 const MIX: &str = "Cannot mix BigInt and other types, use explicit conversions.";
 
 /// Whether `n` is under the size cap.
@@ -267,6 +271,8 @@ impl Vm {
         {
             return Ok(self.big_small(r));
         }
+        let work = (self.big(x).bits() + self.big(y).bits()) as usize / 64 + 1;
+        self.check_work(work)?;
         let r = big_op(op, &self.big(x), &self.big(y));
         match r {
             Ok(n) => self.checked_big(n),
@@ -289,6 +295,7 @@ impl Vm {
                 return Ok(self.big_small(r));
             }
         }
+        self.big_work(id);
         let x = &*self.big(id);
         let n = match op {
             code::NEG => -x,
@@ -331,10 +338,73 @@ impl Vm {
     /// A comparison operand: a BigInt, a string read as one (StringToBigInt), or ToNumber of anything else.
     fn numeric(&mut self, v: &Value) -> Result<Numeric, Value> {
         Ok(match v {
-            Value::Big(id) => Numeric::Big(self.big(*id).into_owned()),
-            Value::Str(s) => text_numeric(self.atoms.get(*s)),
+            Value::Big(id) => {
+                self.big_work(*id);
+                Numeric::Big(self.big(*id).into_owned())
+            }
+            Value::Str(s) => {
+                self.str_work(*s);
+                match text_numeric(self.atoms.get(*s)) {
+                    Ok(n) => n,
+                    Err(digits) => {
+                        let digits = digits.to_owned();
+                        Numeric::Big(self.parse_checked(&digits)?)
+                    }
+                }
+            }
             v => Numeric::Num(self.number_of(v)?),
         })
+    }
+
+    /// The work of an operator that reads BigInt `id` through (a copy, a comparison, its text): its bytes, charged
+    /// as a built-in's work is (`ok_work`).
+    pub(crate) fn big_work(&mut self, id: Id) {
+        if let BigRef::Large(n) = self.big_ref(id) {
+            let bytes = n.bits() as usize / 8;
+            let _ = self.ok_work(bytes);
+        }
+    }
+
+    /// `big_text` where a program's own code asks for it. Decimal text of a large BigInt takes time quadratic in its
+    /// size (70 ms at the cap), so past `LONG_BITS` it is made `DIGITS_STEP` digits at a time, with the time limits
+    /// checked between two steps.
+    pub(crate) fn big_text_checked(&mut self, id: Id) -> Result<String, Value> {
+        let mut n = match self.big_ref(id) {
+            BigRef::Large(n) if n.bits() > LONG_BITS => n.abs(),
+            _ => return Ok(self.big_text(id)),
+        };
+        let negative = self.big(id).is_negative();
+        let scale = BigInt::from(10u32).pow(DIGITS_STEP as u32);
+        let mut low = Vec::new();
+        while n.bits() > LONG_BITS {
+            self.check_work(n.bits() as usize / 8)?;
+            let rest = &n / &scale;
+            low.push((n - &rest * &scale).to_str_radix(10));
+            n = rest;
+        }
+        let mut text = String::from(if negative { "-" } else { "" });
+        text.push_str(&n.to_str_radix(10));
+        for digits in low.iter().rev() {
+            text.push_str(&"0".repeat(DIGITS_STEP - digits.len()));
+            text.push_str(digits);
+        }
+        Ok(text)
+    }
+
+    /// `parse_integer` of text `syntax` accepted. Many decimal digits take time quadratic in their count (0.3 s at
+    /// the cap), so they are read `DIGITS_STEP` at a time, with the time limits checked between two steps.
+    fn parse_checked(&mut self, t: &str) -> Result<BigInt, Value> {
+        let (radix, negative, digits) = radix_digits(t);
+        if radix != 10 || digits.len() <= DIGITS_STEP {
+            return Ok(parse_integer(t));
+        }
+        let mut n = BigInt::zero();
+        for part in digits.as_bytes().chunks(DIGITS_STEP) {
+            self.check_work(n.bits() as usize / 8 + part.len())?;
+            let scale = BigInt::from(10u32).pow(part.len() as u32);
+            n = n * scale + BigInt::parse_bytes(part, 10).unwrap_or_default();
+        }
+        Ok(if negative { -n } else { n })
     }
 
     /// The decimal text of BigInt `id`.
@@ -377,7 +447,8 @@ impl Vm {
         {
             return Err(self.range_error(TOO_BIG));
         }
-        let n = parse_integer(trimmed);
+        let trimmed = trimmed.to_owned();
+        let n = self.parse_checked(&trimmed)?;
         self.checked_big(n)
     }
 }
@@ -547,11 +618,12 @@ fn parse_integer(t: &str) -> BigInt {
 
 /// A string compared with a BigInt, read as the reference's `longTextAsNumeric` reads it: NaN when it is no
 /// integer, an infinity of its sign when it has more digits than any BigInt under the cap, else its BigInt. Long
-/// texts are never parsed whole.
-fn text_numeric(text: &str) -> Numeric {
+/// texts are never parsed whole. `Err` is the text of an integer under the cap, for the caller to parse
+/// (`Vm::parse_checked`).
+fn text_numeric(text: &str) -> Result<Numeric, &str> {
     let trimmed = text.trim_matches(is_js_whitespace);
     if !syntax(trimmed) {
-        return Numeric::Num(f64::NAN);
+        return Ok(Numeric::Num(f64::NAN));
     }
     let (radix, negative, digits) = radix_digits(trimmed);
     let digits = digits.trim_start_matches('0');
@@ -562,14 +634,13 @@ fn text_numeric(text: &str) -> Numeric {
         _ => 10f64.log2(),
     };
     if (digits.len() as f64 - 1.0) * bits_per_digit >= MAX_BIGINT_BITS as f64 {
-        return Numeric::Num(if negative {
+        return Ok(Numeric::Num(if negative {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
-        });
+        }));
     }
-    let n = BigInt::parse_bytes(digits.as_bytes(), radix).unwrap_or_default();
-    Numeric::Big(if negative { -n } else { n })
+    Err(trimmed)
 }
 
 /// A BigInt as a number, rounded as JavaScript's `Number(n)` rounds.
@@ -738,8 +809,10 @@ fn to_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         if !(2.0..=36.0).contains(&base) {
             return Err(vm.range_error("toString() radix must be between 2 and 36."));
         }
+        let bits = vm.big(id).bits() as usize;
+        vm.check_work(bits)?;
         let text = match base as u32 {
-            10 => vm.big_text(id),
+            10 => vm.big_text_checked(id)?,
             radix => vm.big(id).to_str_radix(radix),
         };
         Ok(vm.string_val(text))

@@ -707,22 +707,25 @@ impl Vm {
         if self.atoms.bufs.len() >= MAX_STRINGS {
             self.out_of_memory();
         }
-        if self.heap_meter.is_some() {
+        if self.heap_meter.is_some() || self.has_time_limit() {
             self.charge_concat(parts);
         }
         Value::Str(self.atoms.concat(parts))
     }
 
-    /// Charges the heap meter with what a concatenation copies: every part into a new buffer, or the parts after the
-    /// first when it appends to the first one's buffer in place.
-    #[cold]
+    /// Charges the heap meter and the time limits with what a concatenation copies: every part into a new buffer, or
+    /// the parts after the first when it appends to the first one's buffer in place.
     fn charge_concat(&mut self, parts: &[StrId]) {
         let total: usize = parts.iter().map(|p| self.atoms.byte_len(*p)).sum();
         let kept = match parts.first() {
             Some(&f) if self.atoms.appends_in_place(f) => self.atoms.byte_len(f),
             _ => 0,
         };
-        self.charge_heap(2 * (total - kept) as u64);
+        let copied = total - kept;
+        self.charge_heap(2 * copied as u64);
+        if copied >= 64 {
+            let _ = self.ok_work(copied);
+        }
     }
 
     #[inline]
@@ -738,6 +741,10 @@ impl Vm {
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += 2 * s.len() as u64;
         }
+        // A string made is work done, whichever built-in or operator made it.
+        if s.len() >= 64 {
+            let _ = self.ok_work(s.len());
+        }
         Value::Str(self.atoms.alloc(s))
     }
 
@@ -748,6 +755,9 @@ impl Vm {
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += 2 * s.len() as u64;
+        }
+        if s.len() >= 64 {
+            let _ = self.ok_work(s.len());
         }
         Value::Str(self.atoms.alloc_str(s))
     }
@@ -769,6 +779,56 @@ impl Vm {
             (Value::Undef, Value::Undef) | (Value::Null, Value::Null) => true,
             (Value::Sym(x), Value::Sym(y)) => x == y,
             _ => false,
+        }
+    }
+
+    /// `strict_eq` as an operator runs it: two strings of one length are read through to compare them, which is
+    /// charged as work (`ok_work`), so a loop comparing long strings checks the clock by what it reads.
+    #[inline(always)]
+    pub(crate) fn strict_eq_op(&mut self, a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Str(x), Value::Str(y)) => x == y || self.str_eq(*x, *y),
+            _ => self.strict_eq(a, b),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn str_eq(&mut self, x: StrId, y: StrId) -> bool {
+        let n = self.atoms.get(x).len();
+        if n != self.atoms.get(y).len() {
+            return false;
+        }
+        if n >= 64 {
+            let _ = self.ok_work(n);
+        }
+        self.atoms.get(x) == self.atoms.get(y)
+    }
+
+    /// The work of an operator that reads a string through: one as a number or a property key, or text that isn't
+    /// ASCII for its length or a code unit (`upto` units in: UTF-8 is walked to count UTF-16).
+    #[inline]
+    pub(crate) fn str_work(&mut self, s: StrId) {
+        let n = self.atoms.get(s).len();
+        if n >= 64 {
+            let _ = self.ok_work(n);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn str_walk(&mut self, s: StrId, upto: usize) {
+        let r = self.atoms.sref(s);
+        if !r.ascii && r.units.is_none() {
+            let _ = self.ok_work(r.s.len().min(upto.saturating_mul(3)));
+        }
+    }
+
+    /// A step up a prototype chain: every 256th is charged as work, so a lookup through a very long chain counts
+    /// against the time limits.
+    #[inline(always)]
+    pub(crate) fn hop(&mut self, hops: &mut u32) {
+        *hops += 1;
+        if *hops & 255 == 0 {
+            let _ = self.ok_work(1024);
         }
     }
 
@@ -926,10 +986,15 @@ impl Vm {
             self.heap_point(spent.max(0) as u64);
         }
         let mut r = Ok(());
-        if check && !replaying && self.host.meter.fuel <= 0 {
+        // Under a time limit a built-in's own loop checks the clock too. It can't fail there: once over, the next
+        // step that can finds the fuel spent and ends the run.
+        if !replaying && self.host.meter.fuel <= 0 && (check || self.has_time_limit()) {
             self.host.meter.fuel = FUEL;
             self.checkpoint();
             r = self.check_time();
+            if r.is_err() && !check {
+                self.host.meter.fuel = 1;
+            }
         }
         self.rebudget();
         r
@@ -965,10 +1030,29 @@ impl Vm {
     /// A native call from bytecode costs fifty, unless the built-in is one the reference writes in its bytecode
     /// prelude, which spent that bytecode's fuel itself (see `builtins/fuel.rs`).
     #[inline]
-    fn native_spent(&mut self) {
+    fn native_spent(&mut self, extra: usize) {
         if !std::mem::take(&mut self.host.meter.bytecode) {
             self.spend(NATIVE_FUEL);
         }
+        // Whatever a built-in doesn't charge for itself: a loop of calls checks the clock every 64 of them.
+        let _ = self.ok_work(Self::NATIVE_WORK_CHUNK / 64 + extra);
+    }
+
+    /// Under a time limit, a 1024th of the bytes of the strings a built-in was called on and with: one that works
+    /// through a long string without charging for it (`endsWith`, `parseInt`, `localeCompare`) is then checked
+    /// every 8 MiB of them, not every 64th call.
+    #[inline(always)]
+    fn strings_work(&self, this: &Value, args: &[Value]) -> usize {
+        let mut total = match this {
+            Value::Str(s) => self.atoms.byte_len(*s),
+            _ => 0,
+        };
+        for v in args {
+            if let Value::Str(s) = v {
+                total += self.atoms.byte_len(*s);
+            }
+        }
+        total >> 10
     }
 
     /// A back-edge of a built-in's loop, which the reference's bytecode runs: it counts for this VM's own checks
@@ -992,6 +1076,7 @@ impl Vm {
         if n == 0 {
             return;
         }
+        let _ = self.ok_work(n);
         self.settle_budget();
         let left = self.host.meter.handover as u64;
         let n = n as u64;
@@ -1045,7 +1130,12 @@ impl Vm {
                     }
                     self.native_depth -= 1;
                     let r = r?;
-                    self.native_spent();
+                    let work = if self.has_time_limit() {
+                        self.strings_work(&this, args)
+                    } else {
+                        0
+                    };
+                    self.native_spent(work);
                     return Ok(r);
                 }
                 Kind::Bound(b) => {
@@ -1270,6 +1360,58 @@ impl Vm {
     pub(crate) fn start_cpu_meter(&mut self) {
         if self.limits.clock == crate::Clock::ThreadCpu {
             self.cpu = Some(Box::new(crate::cpu::CpuMeter::new()));
+        }
+    }
+
+    /// Units of O(N) native work (elements, bytes, comparisons, JSON tokens) between time checks when a time limit
+    /// is active.
+    pub(crate) const NATIVE_WORK_CHUNK: usize = 8192;
+
+    /// Whether this run has a `timeout_ms` or `slice_ms` limit.
+    #[inline(always)]
+    pub(crate) fn has_time_limit(&self) -> bool {
+        self.limits.timeout_ms.is_some() || self.limits.slice_ms.is_some()
+    }
+
+    /// Charges `units` of O(N) native work against `timeout_ms` / `slice_ms`. Returns `false` once a time limit has
+    /// expired (with `self.fatal` set). No-op when no time limit is configured.
+    #[inline(always)]
+    pub(crate) fn ok_work(&mut self, units: usize) -> bool {
+        if !self.has_time_limit() {
+            return true;
+        }
+        let work = self
+            .host
+            .meter
+            .native_work
+            .saturating_add(units.min(u32::MAX as usize) as u32);
+        if work < Self::NATIVE_WORK_CHUNK as u32 {
+            self.host.meter.native_work = work;
+            return true;
+        }
+        self.native_work_over()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn native_work_over(&mut self) -> bool {
+        if self.check_time().is_ok() {
+            self.host.meter.native_work = 0;
+            true
+        } else {
+            self.host.meter.native_work = Self::NATIVE_WORK_CHUNK as u32;
+            self.stop_soon();
+            false
+        }
+    }
+
+    /// Charges `units` of O(N) native work against `timeout_ms` / `slice_ms`, returning `Err` once a limit expires.
+    #[inline(always)]
+    pub(crate) fn check_work(&mut self, units: usize) -> Result<(), Value> {
+        if self.ok_work(units) {
+            Ok(())
+        } else {
+            Err(Value::Undef)
         }
     }
 
@@ -1810,6 +1952,10 @@ impl Vm {
                     c?;
                     return Ok(true);
                 }
+                let work = match self.has_time_limit() {
+                    true => self.strings_work(&this, &args),
+                    false => 0,
+                };
                 args.clear();
                 self.arg_pool.push(args);
                 if self.entered {
@@ -1822,7 +1968,7 @@ impl Vm {
                     return Ok(true);
                 }
                 self.push(r?);
-                self.native_spent();
+                self.native_spent(work);
                 Ok(false)
             }
             Kind::Bound(b) => {
@@ -1974,6 +2120,11 @@ impl Vm {
             }
             self.host.meter.bytecode = false;
             self.push(r?);
+            // A constructor is a built-in as any other to the time limits: see `native_spent`.
+            if self.has_time_limit() {
+                let work = Self::NATIVE_WORK_CHUNK / 64 + self.strings_work(&Value::Uninit, &args);
+                let _ = self.ok_work(work);
+            }
             return Ok(false);
         }
         Err(self.not_a_constructor(callee))
@@ -2035,7 +2186,12 @@ impl Vm {
                     .map(|k| Value::Str(self.atoms.atom_str(k)))
                     .collect())
             }
-            _ => Ok(self.for_in_keys(v)),
+            _ => {
+                // The keys are listed whole before the loop takes the first, however soon it ends.
+                let keys = self.for_in_keys(v);
+                self.check_work(keys.len().saturating_mul(16))?;
+                Ok(keys)
+            }
         }
     }
 
@@ -2239,7 +2395,7 @@ impl Vm {
                 self.stack.truncate(frame.base - 2);
                 self.handlers.truncate(frame.hbase as usize);
                 if frame.argc & 1 != 0 {
-                    self.native_spent();
+                    self.native_spent(0);
                 } else {
                     self.host.meter.bytecode = false;
                 }
@@ -3616,6 +3772,7 @@ impl Vm {
                     }
                     Op::Rest(_) => {
                         let extra = self.frames[fi].extra.to_vec();
+                        tri!(self.check_work(extra.len()));
                         let a = self.new_array(extra);
                         self.push(a);
                     }
@@ -4081,13 +4238,13 @@ impl Vm {
                     Op::StrictEq => {
                         let b = self.pop();
                         let a = self.pop();
-                        let r = self.strict_eq(&a, &b);
+                        let r = self.strict_eq_op(&a, &b);
                         self.push(Value::Bool(r));
                     }
                     Op::StrictNe => {
                         let b = self.pop();
                         let a = self.pop();
-                        let r = !self.strict_eq(&a, &b);
+                        let r = !self.strict_eq_op(&a, &b);
                         self.push(Value::Bool(r));
                     }
                     Op::Lt => cmp_op!(code::LT, <),
@@ -4242,6 +4399,7 @@ impl Vm {
                         let Some(v) = v else {
                             throw!(self.range_error("Invalid string length"));
                         };
+                        tri!(self.check_work(len));
                         self.push(v);
                     }
                     Op::Template(i) => {
@@ -4417,6 +4575,7 @@ impl Vm {
                             },
                             _ => Vec::new(),
                         };
+                        tri!(self.check_work(args.len()));
                         let argc = args.len();
                         self.stack.extend(args.into_iter().map(Slot::pack));
                         if tri!(self.call_op(argc)) {
@@ -4444,6 +4603,7 @@ impl Vm {
                             },
                             _ => Vec::new(),
                         };
+                        tri!(self.check_work(args.len()));
                         let argc = args.len();
                         self.stack.extend(args.into_iter().map(Slot::pack));
                         if tri!(self.construct_op(argc)) {
@@ -4889,6 +5049,8 @@ impl Vm {
                             self.iter_step_with(&it, self.stack[base + slot as usize + 1].get())
                         ) {
                             items.push(v);
+                            // The rest of an iterator is taken without a back-edge: each step is charged.
+                            tri!(self.check_work(16));
                         }
                         self.stack[base + slot as usize] = Slot::UNDEF;
                         let a = self.new_array(items);

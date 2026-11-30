@@ -261,6 +261,9 @@ fn to_json_inner(
     key: Key,
     stack: &mut Vec<Id>,
 ) -> Result<Option<Json>, Value> {
+    if !vm.ok_work(1) {
+        return Err(Value::Undef);
+    }
     let v = apply_to_json(vm, v, key, None)?;
     let v = crate::builtins::exotic::json_value(vm, &v, true)?;
     Ok(Some(match &v {
@@ -593,6 +596,9 @@ fn write_head(
     if mode.restart.get() {
         return Ok(Written::Done(false));
     }
+    if !vm.ok_work(1) {
+        return Err(Value::Undef);
+    }
     // Every value is checked, a primitive too: the native walk stops past the run's value depth.
     if stack.len() > mode.max {
         let msg = format!("Value exceeds the maximum depth of {}.", mode.max);
@@ -642,7 +648,12 @@ fn write_head(
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Num(n) => write_number(out, *n),
-        Value::Str(s) => quote_str(vm, out, *s),
+        Value::Str(s) => {
+            if !vm.ok_work(vm.text(*s).len()) {
+                return Err(Value::Undef);
+            }
+            quote_str(vm, out, *s);
+        }
         // The reference's walk takes a symbol for an object with no fields.
         Value::Sym(_) => out.push_str("{}"),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, false)),
@@ -740,7 +751,11 @@ fn write_fields(
             out.push('\n');
             out.push_str(inner);
         }
-        quote_str(vm, out, vm.atoms.atom_str(k));
+        let ks = vm.atoms.atom_str(k);
+        if !vm.ok_work(vm.text(ks).len()) {
+            return Err(Value::Undef);
+        }
+        quote_str(vm, out, ks);
         out.push(':');
         if !opts.indent.is_empty() {
             out.push(' ');
@@ -1322,6 +1337,9 @@ fn emit(
     indent: &str,
     depth: usize,
 ) -> Result<Stage, Value> {
+    if !vm.ok_work(1) {
+        return Err(Value::Undef);
+    }
     let mut v = fr.get(vm, J_VAL);
     if crate::builtins::exotic::may_have_json_forms(vm) {
         let headers =
@@ -1339,7 +1357,12 @@ fn emit(
             out.push_str(if b { "true" } else { "false" })
         }),
         Value::Num(n) => out_value(vm, fr, out, indent, depth, |_, out| write_number(out, n)),
-        Value::Str(s) => out_value(vm, fr, out, indent, depth, |vm, out| quote_str(vm, out, s)),
+        Value::Str(s) => {
+            if !vm.ok_work(vm.text(s).len()) {
+                return Err(Value::Undef);
+            }
+            out_value(vm, fr, out, indent, depth, |vm, out| quote_str(vm, out, s))
+        }
         Value::Undef | Value::Uninit => Ok(Stage::After(false)),
         // `$JsonSpecial` of a value that is not an object: an empty object.
         Value::Sym(_) => out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}")),
@@ -1591,6 +1614,8 @@ struct Parser<'s> {
     text: &'s str,
     i: usize,
     depth: usize,
+    /// Whether a time limit is active on this run.
+    metered: bool,
     /// Whether to record each value's snapshot in `snapshot`, for a reviver.
     snapshots: bool,
     snapshot: Value,
@@ -1612,6 +1637,7 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
         text,
         i: 0,
         depth: 0,
+        metered: vm.has_time_limit(),
         snapshots,
         snapshot: Value::Undef,
     };
@@ -1668,6 +1694,9 @@ impl<'s> Parser<'s> {
     // takes holds only what an object or array needs: in a debug build, a frame holds every branch's locals.
     #[inline(always)]
     fn token(&mut self, vm: &mut Vm) -> Res {
+        if self.metered && !vm.ok_work(1) {
+            return Err(Value::Undef);
+        }
         match self.s.get(self.i) {
             Some(b'{') => self.object(vm),
             Some(b'[') => self.array(vm),
@@ -1835,7 +1864,18 @@ impl<'s> Parser<'s> {
         let mut out = String::new();
         let mut escaped = false;
         let mut start = self.i;
+        let mut next_check = if self.metered {
+            self.i + Vm::NATIVE_WORK_CHUNK
+        } else {
+            usize::MAX
+        };
         loop {
+            if self.i >= next_check {
+                if !vm.ok_work(Vm::NATIVE_WORK_CHUNK) {
+                    return Err(Value::Undef);
+                }
+                next_check = self.i + Vm::NATIVE_WORK_CHUNK;
+            }
             let Some(&c) = self.s.get(self.i) else {
                 return Err(self.error(vm));
             };

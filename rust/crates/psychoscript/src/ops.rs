@@ -56,9 +56,11 @@ impl Vm {
             Value::Str(s) => {
                 let s = *s;
                 if key == self.names.length {
+                    self.str_walk(s, usize::MAX);
                     return Ok(Value::Num(self.atoms.sref(s).len16() as f64));
                 }
                 if let Some(i) = self.atoms.index(key) {
+                    self.str_walk(s, i as usize);
                     return Ok(match self.atoms.sref(s).code_unit(i as usize) {
                         Some(c) => self.char_str(c),
                         None => Value::Undef,
@@ -166,6 +168,7 @@ impl Vm {
     #[inline(never)]
     pub fn get_obj(&mut self, id: Id, key: Atom) -> Value {
         let mut cur = id;
+        let mut hops = 0u32;
         loop {
             let o = &self.heap[cur as usize];
             match &o.kind {
@@ -237,10 +240,11 @@ impl Vm {
                 let pair = p.value();
                 return self.accessor_read(pair, Value::Obj(id), key);
             }
-            match o.proto {
-                Some(p) => cur = p,
-                None => return Value::Undef,
-            }
+            let Some(p) = o.proto else {
+                return Value::Undef;
+            };
+            cur = p;
+            self.hop(&mut hops);
         }
     }
 
@@ -406,6 +410,7 @@ impl Vm {
             (Value::Str(s), Value::Num(n)) => {
                 let i = *n as usize;
                 if i as f64 == *n {
+                    self.str_walk(*s, i);
                     return Ok(match self.atoms.sref(*s).code_unit(i) {
                         Some(c) => self.char_str(c),
                         None => Value::Undef,
@@ -430,14 +435,18 @@ impl Vm {
     #[inline(never)]
     pub fn key_of(&mut self, k: &Value) -> Result<Atom, Value> {
         Ok(match k {
-            Value::Str(s) => self.atoms.intern_id(*s),
+            Value::Str(s) => {
+                // A key is hashed to find its atom.
+                self.str_work(*s);
+                self.atoms.intern_id(*s)
+            }
             Value::Num(n) => {
                 let s = num_to_string(*n);
                 self.atoms.intern(&s)
             }
             Value::Sym(s) => *s,
             Value::Big(id) => {
-                let s = self.big_text(*id);
+                let s = self.big_text_checked(*id)?;
                 self.atoms.intern(&s)
             }
             Value::Obj(_) => {
@@ -775,11 +784,13 @@ impl Vm {
                         return Err(self.range_error("Invalid array length"));
                     }
                     if flags & SPARSE != 0 {
+                        let _ = self.ok_work(n as usize);
                         self.unsparse(id, n as usize);
                     } else if let Kind::Array(items) = &mut self.heap[id as usize].kind {
                         let grown = (n as usize).saturating_sub(items.len()) as u64;
                         items.resize(n as usize, Value::Uninit);
                         self.charge_heap(grown * crate::heap::ELEMENT_BYTES);
+                        let _ = self.ok_work(grown as usize);
                     }
                     return Ok(());
                 }
@@ -1074,6 +1085,8 @@ impl Vm {
             let k = self.key_text(key);
             return Err(self.type_error(&format!("Cannot delete property '{k}'.")));
         }
+        // Removing a property moves the ones after it, and makes a large object's index again.
+        let _ = self.ok_work(self.heap[id as usize].props.len().saturating_mul(4));
         if self.heap[id as usize].props.remove(key) {
             self.guard(id, key);
         }
@@ -1119,7 +1132,11 @@ impl Vm {
             && !self.is_opaque_operand(k)
         {
             let key = self.key_of(k)?;
-            return Ok(self.has_key(*id, key));
+            let mut hops = 0;
+            let has = self.has_key_hops(*id, key, &mut hops);
+            // A long prototype chain walked is work: see `hop`.
+            let _ = self.ok_work(hops / 256 * 1024);
+            return Ok(has);
         }
         if self.is_opaque_operand(o) || self.is_opaque_operand(k) {
             return Err(self.invalid_data("Binary operators require data values."));
@@ -1128,6 +1145,11 @@ impl Vm {
     }
 
     pub fn has_key(&self, id: Id, key: Atom) -> bool {
+        self.has_key_hops(id, key, &mut 0)
+    }
+
+    /// `has_key`, adding to `hops` the steps up the prototype chain it took.
+    fn has_key_hops(&self, id: Id, key: Atom, hops: &mut usize) -> bool {
         let mut cur = id;
         loop {
             let o = &self.heap[cur as usize];
@@ -1157,6 +1179,7 @@ impl Vm {
                 Some(p) => cur = p,
                 None => return false,
             }
+            *hops += 1;
         }
     }
 
@@ -1210,12 +1233,13 @@ impl Vm {
         if self.is_namespace(*cur) {
             return Ok(false);
         }
-        let mut cur = *cur;
+        let (mut cur, mut hops) = (*cur, 0);
         while let Some(p) = self.heap[cur as usize].proto {
             if p == proto {
                 return Ok(true);
             }
             cur = p;
+            self.hop(&mut hops);
         }
         Ok(false)
     }
@@ -1306,6 +1330,7 @@ impl Vm {
         if n > MAX_ARRAY_LEN {
             return Err(self.range_error("Invalid array length."));
         }
+        self.check_work(n)?;
         self.unsparse(id, n);
         Ok(())
     }
@@ -1316,20 +1341,42 @@ impl Vm {
             return self.namespace_names(id).unwrap_or_default();
         }
         let mut out = Vec::new();
-        match &self.heap[id as usize].kind {
-            Kind::Array(items) | Kind::Arguments(items) => {
-                for (i, v) in items.iter().enumerate() {
-                    if !matches!(v, Value::Uninit) {
+        enum IndexKind {
+            Dense(usize),
+            Exotic(usize),
+            None,
+        }
+        let kind = match &self.heap[id as usize].kind {
+            Kind::Array(items) | Kind::Arguments(items) => IndexKind::Dense(items.len()),
+            k if exotic::is_exotic(k) => IndexKind::Exotic(exotic::index_len(self, id)),
+            _ => IndexKind::None,
+        };
+        match kind {
+            IndexKind::Dense(n) => {
+                for i in 0..n {
+                    if !self.ok_work(1) {
+                        return Vec::new();
+                    }
+                    let present = match &self.heap[id as usize].kind {
+                        Kind::Array(items) | Kind::Arguments(items) => {
+                            !matches!(items[i], Value::Uninit)
+                        }
+                        _ => false,
+                    };
+                    if present {
                         out.push(self.atoms.intern(&i.to_string()));
                     }
                 }
             }
-            k if exotic::is_exotic(k) => {
-                for i in 0..exotic::index_len(self, id) {
+            IndexKind::Exotic(n) => {
+                for i in 0..n {
+                    if !self.ok_work(1) {
+                        return Vec::new();
+                    }
                     out.push(self.atoms.intern(&i.to_string()));
                 }
             }
-            _ => {}
+            IndexKind::None => {}
         }
         let props = &self.heap[id as usize].props;
         let mut ints = Vec::new();
@@ -1379,7 +1426,17 @@ impl Vm {
             }
         }
         let keys = self.own_keys(id);
-        keys.into_iter().map(|k| (k, self.get_obj(id, k))).collect()
+        if self.fatal.is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if !self.ok_work(1) {
+                return Vec::new();
+            }
+            out.push((k, self.get_obj(id, k)));
+        }
+        out
     }
 
     /// Own enumerable properties keyed by the well-known symbols, which spread and `Object.assign` copy too.
@@ -1495,6 +1552,11 @@ impl Vm {
         let before = self.heap[target as usize].props.len();
         self.copy_props(target, v, &[])?;
         self.charge_props(target, before);
+        let added = self.heap[target as usize]
+            .props
+            .len()
+            .saturating_sub(before);
+        self.check_work(added)?;
         Ok(())
     }
 
@@ -1573,6 +1635,7 @@ impl Vm {
                 self.heap[target as usize]
                     .props
                     .reserve_exact(entries.len().saturating_sub(excluded.len()));
+                self.check_work(entries.len().saturating_mul(32))?;
                 for (k, v) in entries {
                     if !excluded.contains(&k) {
                         self.define(target, k, v);
@@ -1601,9 +1664,11 @@ impl Vm {
                 // Each level's own enumerable keys that no nearer level has as an own key of any kind.
                 let mut chain = vec![*id];
                 let mut cur = self.heap[*id as usize].proto;
+                let mut hops = 0;
                 while let Some(p) = cur {
                     chain.push(p);
                     cur = self.heap[p as usize].proto;
+                    self.hop(&mut hops);
                 }
                 let mut out: Vec<Atom> = Vec::new();
                 for (depth, level) in chain.iter().enumerate() {
@@ -1618,7 +1683,9 @@ impl Vm {
                     .collect()
             }
             Value::Str(s) => {
+                self.str_walk(*s, usize::MAX);
                 let n = self.atoms.sref(*s).len16();
+                let _ = self.ok_work(n);
                 (0..n).map(|i| self.string_val(i.to_string())).collect()
             }
             _ => Vec::new(),
@@ -1682,7 +1749,10 @@ impl Vm {
     pub fn number_of(&mut self, v: &Value) -> Result<f64, Value> {
         Ok(match v {
             Value::Num(n) => *n,
-            Value::Str(s) => str_to_num(self.atoms.get(*s)),
+            Value::Str(s) => {
+                self.str_work(*s);
+                str_to_num(self.atoms.get(*s))
+            }
             Value::Bool(b) => *b as u8 as f64,
             Value::Null => 0.0,
             Value::Undef | Value::Uninit => f64::NAN,
@@ -1722,7 +1792,7 @@ impl Vm {
             // The reference's ToString of a symbol is its host's `String`, which names it.
             Value::Sym(s) => return Ok(self.static_id(symbol_text(*s))),
             Value::Big(id) => {
-                let s = self.big_text(*id);
+                let s = self.big_text_checked(*id)?;
                 return Ok(match self.string_val(s) {
                     Value::Str(s) => s,
                     _ => self.static_id(""),
@@ -1946,8 +2016,8 @@ impl Vm {
             A::Gt => Value::Bool(self.less_than(&b, &a, false)?.unwrap_or(false)),
             A::Le => Value::Bool(self.less_than(&b, &a, false)?.is_some_and(|v| !v)),
             A::Ge => Value::Bool(self.less_than(&a, &b, true)?.is_some_and(|v| !v)),
-            A::StrictEq => Value::Bool(self.strict_eq(&a, &b)),
-            A::StrictNe => Value::Bool(!self.strict_eq(&a, &b)),
+            A::StrictEq => Value::Bool(self.strict_eq_op(&a, &b)),
+            A::StrictNe => Value::Bool(!self.strict_eq_op(&a, &b)),
         })
     }
 
@@ -1967,6 +2037,11 @@ impl Vm {
             (self.op_primitive(a, b, Hint::Number)?, pb)
         };
         if let (Value::Str(x), Value::Str(y)) = (&pa, &pb) {
+            // The strings are read through as far as they agree: at most the shorter one.
+            let n = self.atoms.get(*x).len().min(self.atoms.get(*y).len());
+            if n >= 64 {
+                let _ = self.ok_work(n);
+            }
             return Ok(Some(self.atoms.sref(*x).cmp16(self.atoms.sref(*y)).is_lt()));
         }
         if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
@@ -1986,9 +2061,10 @@ impl Vm {
             (Value::Undef | Value::Null, Value::Undef | Value::Null) => true,
             (Value::Undef | Value::Null, _) | (_, Value::Undef | Value::Null) => false,
             (Value::Num(x), Value::Str(s)) | (Value::Str(s), Value::Num(x)) => {
+                self.str_work(*s);
                 *x == str_to_num(self.atoms.get(*s))
             }
-            (Value::Str(x), Value::Str(y)) => self.atoms.get(*x) == self.atoms.get(*y),
+            (Value::Str(x), Value::Str(y)) => x == y || self.str_eq(*x, *y),
             (Value::Bool(x), _) => {
                 let n = Value::Num(*x as u8 as f64);
                 return self.loose_eq(&n, b);
@@ -2046,9 +2122,19 @@ impl Vm {
                     self.densify(*id)?;
                     return self.iterate_to_vec(v);
                 }
-                Kind::Array(items) => return Ok(without_holes(items)),
+                Kind::Array(items) => {
+                    let n = items.len();
+                    self.check_work(n)?;
+                    if let Kind::Array(items) = &self.heap[*id as usize].kind {
+                        return Ok(without_holes(items));
+                    }
+                }
                 Kind::Set(m) => {
-                    return Ok(m.iter().map(|(k, _)| *k).collect());
+                    let n = m.live;
+                    self.check_work(n)?;
+                    if let Kind::Set(m) = &self.heap[*id as usize].kind {
+                        return Ok(m.iter().map(|(k, _)| *k).collect());
+                    }
                 }
                 Kind::Generator(GenState::Suspended(_)) => return self.collect_generator(*id),
                 _ => {}
@@ -2059,6 +2145,7 @@ impl Vm {
             let mut out = Vec::new();
             let mut at = 0;
             while let Some(cp) = crate::strings::code_point_at(&text, at) {
+                self.check_work(1)?;
                 at += cp.len();
                 out.push(match cp.as_bytes() {
                     [b] if *b < 128 => Value::Str(self.char_strs[*b as usize]),

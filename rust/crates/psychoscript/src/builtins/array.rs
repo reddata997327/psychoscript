@@ -252,8 +252,11 @@ fn array_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         if n < 0.0 || n.fract() != 0.0 || n > MAX_ARRAY_LEN as f64 {
             return Err(vm.range_error("Invalid array length."));
         }
-        return Ok(vm.new_array(vec![Value::Uninit; n as usize]));
+        let len = n as usize;
+        vm.check_work(len)?;
+        return Ok(vm.new_array(vec![Value::Uninit; len]));
     }
+    vm.check_work(args.len())?;
     Ok(vm.new_array(args.to_vec()))
 }
 
@@ -264,6 +267,7 @@ fn array_is_array(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 }
 
 fn array_of(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    vm.check_work(args.len())?;
     Ok(vm.new_array(args.to_vec()))
 }
 
@@ -278,6 +282,7 @@ pub(crate) struct ArrayFromIterable;
 
 impl ForOf for ArrayFromIterable {
     fn item(vm: &mut Vm, fr: Frame, x: Value) -> Result<Flow, Value> {
+        vm.check_work(1)?;
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
         let n = len(vm, out);
         if n >= MAX_ARRAY_LEN {
@@ -383,8 +388,9 @@ fn array_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
         ];
         return vm.enter_native(op, callee, Value::Undef, &slots);
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(Vm::NATIVE_WORK_CHUNK));
     for i in 0..n {
+        vm.check_work(1)?;
         out.push(match has_indexes {
             true => vm.get_elem(&src, &Value::Num(i as f64))?,
             false => Value::Undef,
@@ -554,7 +560,7 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.push(r.get());
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
             i += 1;
             fr.set_index(vm, 4, i);
         }
@@ -632,6 +638,7 @@ fn a_pop(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 fn a_shift(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
+    vm.check_work(len(vm, id))?;
     let items = items_mut(vm, id, Some(-1))?;
     if items.is_empty() {
         return Ok(Value::Undef);
@@ -642,6 +649,7 @@ fn a_shift(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
     check_mutable(vm, id, Some(args.len() as i64))?;
+    vm.check_work(len(vm, id) + args.len())?;
     charge_growth(vm, args.len() as i64);
     for a in args {
         vm.reject_circular(id, a, "Array.unshift result")?;
@@ -663,6 +671,7 @@ fn a_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         if is_sparse(vm, id) {
             return slice_sparse(vm, id, s, e);
         }
+        vm.check_work(e - s)?;
         let out = items(vm, id)[s..e].to_vec();
         Ok(vm.new_array(out))
     })
@@ -673,6 +682,7 @@ fn slice_sparse(vm: &mut Vm, id: Id, s: usize, e: usize) -> Res {
     if e - s > MAX_ARRAY_LEN {
         return Err(vm.range_error("Invalid array length."));
     }
+    vm.check_work(e - s)?;
     let mut out = vec![Value::Uninit; e - s];
     let dense = items(vm, id);
     for (i, v) in dense.iter().enumerate().take(e).skip(s) {
@@ -705,6 +715,7 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         for a in &insert {
             vm.reject_circular(id, a, "Array.splice result")?;
         }
+        vm.check_work(n + insert.len())?;
         let growth = insert.len() as i64 - count as i64;
         charge_growth(vm, growth);
         let items = items_mut(vm, id, Some(growth))?;
@@ -718,6 +729,7 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[0, 1], |vm, args| {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
+        vm.check_work(n + args.len().saturating_sub(2))?;
         let mut out = without_holes(items(vm, id));
         out.splice(start..start + count, args.iter().skip(2).cloned());
         Ok(vm.new_array(out))
@@ -726,18 +738,26 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
+    vm.check_work(len(vm, id))?;
     let mut out = items(vm, id).to_vec();
     for a in args {
-        match a {
+        let added = match a {
             Value::Obj(o) if matches!(vm.heap[*o as usize].kind, Kind::Array(_)) => {
                 vm.densify(*o)?;
-                out.extend_from_slice(items(vm, *o));
+                let slice = items(vm, *o);
+                let k = slice.len();
+                out.extend_from_slice(slice);
+                k
             }
-            v => out.push(*v),
-        }
+            v => {
+                out.push(*v);
+                1
+            }
+        };
         if out.len() > MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length."));
         }
+        vm.check_work(added.max(1))?;
     }
     Ok(vm.new_array(out))
 }
@@ -751,6 +771,7 @@ pub fn join(vm: &mut Vm, id: Id, sep: &str, seen: &mut Vec<Id>) -> Result<String
     let mut out = String::new();
     let n = len(vm, id);
     for i in 0..n {
+        let before = out.len();
         if i > 0 {
             out.push_str(sep);
         }
@@ -770,6 +791,7 @@ pub fn join(vm: &mut Vm, id: Id, sep: &str, seen: &mut Vec<Id>) -> Result<String
         if out.len() > crate::ops::MAX_STRING_LEN {
             return Err(vm.range_error("Invalid string length"));
         }
+        vm.check_work((out.len() - before).max(1))?;
     }
     seen.pop();
     Ok(out)
@@ -851,8 +873,9 @@ fn joined(vm: &mut Vm, id: Id, sep: Option<Value>) -> Res {
             }
             None => ",".to_owned(),
         };
-        let list = items(vm, id).to_vec();
-        check_join_length(vm, &list, &sep)?;
+        if join_too_long(vm, items(vm, id), &sep) {
+            return Err(vm.range_error("Invalid string length"));
+        }
         let s = join(vm, id, &sep, &mut Vec::new())?;
         return Ok(vm.string_val(s));
     }
@@ -875,6 +898,7 @@ fn joined(vm: &mut Vm, id: Id, sep: Option<Value>) -> Res {
     check_join_length(vm, &list[parts..], &sep)?;
     let mut out = String::new();
     for (i, v) in list[parts..].iter().enumerate() {
+        let before = out.len();
         if i > 0 {
             out.push_str(&sep);
         }
@@ -883,6 +907,7 @@ fn joined(vm: &mut Vm, id: Id, sep: Option<Value>) -> Res {
         if out.len() > crate::ops::MAX_STRING_LEN {
             return Err(vm.range_error("Invalid string length"));
         }
+        vm.check_work((out.len() - before).max(1))?;
     }
     let r = Ok(vm.string_val(out));
     c.finish(vm, r)
@@ -891,8 +916,15 @@ fn joined(vm: &mut Vm, id: Id, sep: Option<Value>) -> Res {
 /// The reference's `joinText` bound: with a BigInt among the elements, whose decimal text takes long to make near the
 /// size cap, a join refuses a result too long before it converts any, its length estimated from the BigInts' bits.
 fn check_join_length(vm: &mut Vm, list: &[Value], sep: &str) -> Result<(), Value> {
+    if join_too_long(vm, list, sep) {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(())
+}
+
+fn join_too_long(vm: &Vm, list: &[Value], sep: &str) -> bool {
     if !list.iter().any(|v| matches!(v, Value::Big(_))) {
-        return Ok(());
+        return false;
     }
     let sep = sep.encode_utf16().count() as f64;
     let mut total = -sep;
@@ -908,10 +940,7 @@ fn check_join_length(vm: &mut Vm, list: &[Value], sep: &str) -> Result<(), Value
                 _ => 0.0,
             };
     }
-    if total > crate::ops::MAX_STRING_LEN as f64 {
-        return Err(vm.range_error("Invalid string length"));
-    }
-    Ok(())
+    total > crate::ops::MAX_STRING_LEN as f64
 }
 
 /// The arguments at `positions` as the reference's `optNumber` reads them before `body` does: an object converts
@@ -983,7 +1012,7 @@ pub(crate) fn to_locale_string_step(vm: &mut Vm, fr: Frame, input: Input) -> Res
             let joined = vm.concat_strs(&[o, s]);
             fr.set(vm, 0, joined);
             i += 1;
-            fuel::step(vm);
+            fuel::step(vm)?;
         }
         Input::Threw(e) => return Err(e),
         Input::Start | Input::Finished(_) => {}
@@ -1006,7 +1035,7 @@ pub(crate) fn to_locale_string_step(vm: &mut Vm, fr: Frame, input: Input) -> Res
             return fr.call_slots(vm, Slot::pack(f), Slot::pack(item), [locales, options]);
         }
         i += 1;
-        fuel::step(vm);
+        fuel::step(vm)?;
     }
     vm.bytecode_builtin();
     Ok(Step::Done(fr.get(vm, 0)))
@@ -1014,8 +1043,10 @@ pub(crate) fn to_locale_string_step(vm: &mut Vm, fr: Frame, input: Input) -> Res
 
 fn a_reverse(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
+    let n = len(vm, id);
+    vm.check_work(n)?;
     // Fewer than two items means no writes at all, so a frozen one-item array reverses fine.
-    if len(vm, id) > 1 {
+    if n > 1 {
         items_mut(vm, id, None)?.reverse();
     }
     Ok(this)
@@ -1023,6 +1054,7 @@ fn a_reverse(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 fn a_to_reversed(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
+    vm.check_work(len(vm, id))?;
     let mut out = without_holes(items(vm, id));
     out.reverse();
     Ok(vm.new_array(out))
@@ -1039,6 +1071,7 @@ fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[1], |vm, args| {
         let n = len(vm, id);
         let from = to_index(vm, &arg(args, 1), n, 0)?;
+        vm.check_work(n.saturating_sub(from))?;
         let r = items(vm, id)
             .iter()
             .enumerate()
@@ -1079,6 +1112,7 @@ fn a_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
             return Ok(Value::Num(-1.0));
         }
         let from = from as usize;
+        vm.check_work(from + 1)?;
         let tail = vm.sparse_tail(id);
         let far = tail
             .iter()
@@ -1109,6 +1143,7 @@ fn a_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[1], |vm, args| {
         let n = len(vm, id);
         let from = to_index(vm, &arg(args, 1), n, 0)?;
+        vm.check_work(n.saturating_sub(from))?;
         if is_sparse(vm, id) {
             return Ok(Value::Bool(includes_sparse(vm, id, &x, from, n)));
         }
@@ -1242,7 +1277,7 @@ pub(crate) fn each_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
                 vm.bytecode_builtin();
                 return Ok(Step::Done(done));
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
             if order.is_some() {
                 fr.set_index(vm, EACH_WALKED, i + 1);
             }
@@ -1270,7 +1305,7 @@ pub(crate) fn each_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
             if let Some(v) = present(vm, id, k) {
                 return each_call(vm, fr, this, k, k, v);
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
             k += 1;
         }
         vm.bytecode_builtin();
@@ -1283,7 +1318,7 @@ pub(crate) fn each_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
             fr.set_index(vm, EACH_WALKED, walked);
             return each_call(vm, fr, this, k, i, v);
         }
-        fuel::step(vm);
+        fuel::step(vm)?;
         walked = i + 1;
         k += 1;
     }
@@ -1479,7 +1514,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], callee: Id, reverse: bool) -
             if let Some(v) = present(vm, id, i) {
                 break v;
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
         }
     };
     let order = match order {
@@ -1518,7 +1553,7 @@ pub(crate) fn reduce_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         Input::Start => {}
         Input::Returned(r) => {
             fr.set_slot(vm, RED_ACC, r);
-            fuel::step(vm);
+            fuel::step(vm)?;
         }
         Input::Threw(e) => return Err(e),
         Input::Finished(_) => {}
@@ -1555,7 +1590,7 @@ pub(crate) fn reduce_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
                 [acc, Slot::pack(v), Slot::index(i), this],
             );
         }
-        fuel::step(vm);
+        fuel::step(vm)?;
     }
     if order.is_some() {
         let (full, mut walked) = (fr.index(vm, RED_FULL), fr.index(vm, RED_WALKED));
@@ -1617,6 +1652,7 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
     let c = fuel::Conversions::default();
     let mut primitives = Vec::with_capacity(defined.len());
     for v in &defined {
+        vm.check_work(1)?;
         primitives.push(match v {
             Value::Obj(_) => {
                 let text = super::builtin_string(vm, v)?;
@@ -1633,8 +1669,13 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
             sort_default_fuel(vm, &c, keyed.len());
         }
         c.finish(vm, Ok(()))?;
-        // Stable, as the reference's sort.
-        keyed.sort_by_key(|k| k.0);
+        // Stable, as the reference's sort; when a time limit is active, sort through the metered merge sort.
+        if !vm.has_time_limit() || keyed.len() <= Vm::NATIVE_WORK_CHUNK {
+            vm.check_work(keyed.len())?;
+            keyed.sort_by_key(|k| k.0);
+        } else {
+            keyed = merge_sort(vm, keyed, &mut |_, a, b| Ok(a.0 > b.0))?;
+        }
         let mut out: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
         out.extend(undefs);
         return Ok(out);
@@ -1643,6 +1684,7 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
     // Equal BigInts, whose decimal text is slow to make, share one key.
     let mut texts = rustc_hash::FxHashMap::default();
     for p in primitives.iter() {
+        vm.check_work(1)?;
         keys.push(match p {
             Value::Big(b) => match texts.get(b) {
                 Some(s) => *s,
@@ -1693,7 +1735,7 @@ fn sort_default_fuel(vm: &mut Vm, c: &fuel::Conversions, n: usize) {
     for i in 0..steps {
         fuel::native(vm);
         if i + 1 < steps {
-            fuel::step(vm);
+            let _ = fuel::step(vm);
         }
     }
     fuel::native(vm);
@@ -1817,7 +1859,7 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
                 fr.slot(vm, SORT_WORK + right - 1)
             };
             fr.set_slot(vm, SORT_WORK + n + at, item);
-            fuel::step(vm);
+            fuel::step(vm)?;
         }
         Input::Threw(e) => return Err(e),
         Input::Finished(_) => {}
@@ -1843,7 +1885,7 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
             vm.stack.copy_within(aux + low..aux + high, work + low);
             // `$MergeRest`, and the back-edge to the next merge.
             fuel::native(vm);
-            fuel::step(vm);
+            fuel::step(vm)?;
             let m = fr.index(vm, SORT_M) + 1;
             let plan = SORT_WORK + 2 * n + 3 * m;
             if m + 1 >= n {
@@ -1907,6 +1949,7 @@ fn merge_sort<T: Clone>(
     }
     let run = 8;
     for start in (0..n).step_by(run) {
+        vm.check_work(run)?;
         let end = (start + run).min(n);
         for i in start + 1..end {
             let mut j = i;
@@ -1926,6 +1969,7 @@ fn merge_sort<T: Clone>(
             let end = (start + 2 * width).min(n);
             let (mut i, mut j) = (start, mid);
             while i < mid && j < end {
+                vm.check_work(1)?;
                 if greater(vm, &v[i], &v[j])? {
                     buf.push(v[j].clone());
                     j += 1;
@@ -1933,6 +1977,10 @@ fn merge_sort<T: Clone>(
                     buf.push(v[i].clone());
                     i += 1;
                 }
+            }
+            let rem = (mid - i) + (end - j);
+            if rem > 0 {
+                vm.check_work(rem)?;
             }
             buf.extend_from_slice(&v[i..mid]);
             buf.extend_from_slice(&v[j..end]);
@@ -1989,23 +2037,26 @@ fn a_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 /// Flattens `list` into `out`, dropping holes at every level.
-fn flatten(vm: &Vm, out: &mut Vec<Value>, list: &[Value], depth: f64) {
+fn flatten(vm: &mut Vm, out: &mut Vec<Value>, list: &[Value], depth: f64) -> Result<(), Value> {
     for v in list {
+        vm.check_work(1)?;
         if let Value::Uninit = v {
             continue;
         }
         if depth >= 1.0
             && let Value::Obj(o) = v
-            && let Kind::Array(inner) = &vm.heap[*o as usize].kind
+            && matches!(vm.heap[*o as usize].kind, Kind::Array(_))
         {
-            flatten(vm, out, inner, depth - 1.0);
+            let inner = items(vm, *o).to_vec();
+            flatten(vm, out, &inner, depth - 1.0)?;
             // A sparse array's far elements follow its items; its holes are dropped anyway.
             let tail: Vec<Value> = vm.sparse_tail(*o).into_iter().map(|(_, v)| v).collect();
-            flatten(vm, out, &tail, depth - 1.0);
+            flatten(vm, out, &tail, depth - 1.0)?;
             continue;
         }
         out.push(*v);
     }
+    Ok(())
 }
 
 fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -2017,7 +2068,7 @@ fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         };
         let list = items(vm, id).to_vec();
         let mut out = Vec::new();
-        flatten(vm, &mut out, &list, depth.min(64.0));
+        flatten(vm, &mut out, &list, depth.min(64.0))?;
         Ok(vm.new_array(out))
     })
 }
@@ -2079,7 +2130,7 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
                         if let Some(v) = present(vm, inner, at) {
                             flat.push(v);
                         }
-                        fuel::step(vm);
+                        fuel::step(vm)?;
                         inner_walked = at + 1;
                     }
                     let end = len(vm, inner).min(m);
@@ -2090,7 +2141,7 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.extend(flat);
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
             walked = fr.index(vm, 7) + 1;
         }
         Input::Threw(e) => return Err(e),
@@ -2111,7 +2162,7 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
             let (f, this_arg) = (fr.slot(vm, 0), fr.slot(vm, 1));
             return fr.call_slots(vm, f, this_arg, [Slot::pack(v), Slot::index(i), this]);
         }
-        fuel::step(vm);
+        fuel::step(vm)?;
         walked = i + 1;
     }
     holes(vm, &mut walked, n);
@@ -2131,9 +2182,9 @@ fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         if e > items(vm, id).len() {
             vm.densify(id)?;
         }
-        let items = array_items(vm, id)?;
-        for slot in items.iter_mut().take(e).skip(s) {
-            *slot = v;
+        if e > s {
+            vm.check_work(e - s)?;
+            array_items(vm, id)?[s..e].fill(v);
         }
         Ok(this)
     })
@@ -2165,6 +2216,7 @@ fn a_copy_within(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 .iter()
                 .any(|v| matches!(v, Value::Uninit))
         {
+            vm.check_work(count)?;
             let copy: Vec<Value> = items(vm, id)[start..start + count].to_vec();
             let out = array_items(vm, id)?;
             out[target..target + count].copy_from_slice(&copy);
@@ -2177,6 +2229,7 @@ fn a_copy_within(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 (start as i64, target as i64, 1)
             };
         for _ in 0..count {
+            vm.check_work(1)?;
             let from_i = from as usize;
             let to_i = to as usize;
             if let Some(v) = present_inherited(vm, id, from_i) {
@@ -2224,6 +2277,7 @@ fn a_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let Some(i) = rel_index(vm, &arg(args, 0), n)? else {
             return Err(vm.range_error("Array.with index is out of range."));
         };
+        vm.check_work(n)?;
         let mut out = without_holes(items(vm, id));
         out[i] = arg(args, 1);
         Ok(vm.new_array(out))
