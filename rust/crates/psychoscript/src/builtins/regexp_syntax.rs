@@ -155,51 +155,92 @@ enum Paren {
 }
 
 /// Named groups seen so far: a name may repeat only in another alternative.
+///
+/// Each alternative, of the pattern and of each group, is a set of the names used in it, and a group that closes
+/// joins its sets to the one it is in. A name can't be used while the set of its last use is the one the pattern or
+/// a group still open is at; when the last use allows another, so does every earlier one. So a use is one lookup and
+/// nothing is copied, where each group and each `|` copied the names so far: 8 s for 15,000 groups after 3,000
+/// names.
 struct Names {
-    all: HashSet<Vec<u32>>,
-    nested: Vec<HashSet<Vec<u32>>>,
-    active: Vec<HashSet<Vec<u32>>>,
+    /// Each name, with the set its last use is in.
+    all: HashMap<Vec<u32>, usize>,
+    /// What each set was joined to: itself until then.
+    joined: Vec<usize>,
+    /// For a set not joined to another: whether the pattern or a group still open is at it.
+    current: Vec<bool>,
+    /// The pattern, then each group still open: the set it is at, and the sets of its earlier alternatives.
+    open: Vec<(usize, Vec<usize>)>,
 }
 
 impl Names {
     fn new() -> Names {
         Names {
-            all: HashSet::new(),
-            nested: vec![HashSet::new()],
-            active: vec![HashSet::new()],
+            all: HashMap::new(),
+            joined: vec![0],
+            current: vec![true],
+            open: vec![(0, Vec::new())],
         }
+    }
+
+    /// A new set, for an alternative that starts.
+    fn set(&mut self) -> usize {
+        self.joined.push(self.joined.len());
+        self.current.push(true);
+        self.joined.len() - 1
+    }
+
+    /// The set that `set` is part of by now.
+    fn whole(&mut self, mut set: usize) -> usize {
+        while self.joined[set] != set {
+            self.joined[set] = self.joined[self.joined[set]];
+            set = self.joined[set];
+        }
+        set
     }
 
     fn next_alternative(&mut self) {
-        let done = std::mem::take(self.active.last_mut().expect("a scope"));
-        self.nested.last_mut().expect("a scope").extend(done);
-        let n = self.active.len();
-        if n > 1 {
-            let outer = self.active[n - 2].clone();
-            self.active[n - 1].extend(outer);
-        }
+        let next = self.set();
+        let Some((at, earlier)) = self.open.last_mut() else {
+            return;
+        };
+        let done = std::mem::replace(at, next);
+        earlier.push(done);
+        let done = self.whole(done);
+        self.current[done] = false;
     }
 
     fn push(&mut self) {
-        let top = self.active.last().cloned().unwrap_or_default();
-        self.nested.push(HashSet::new());
-        self.active.push(top);
+        let at = self.set();
+        self.open.push((at, Vec::new()));
     }
 
     fn pop(&mut self) {
-        let (Some(mut nested), Some(active)) = (self.nested.pop(), self.active.pop()) else {
+        if self.open.len() < 2 {
+            return;
+        }
+        let Some((at, mut sets)) = self.open.pop() else {
             return;
         };
-        nested.extend(active);
-        if let Some(outer) = self.active.last_mut() {
-            outer.extend(nested);
+        sets.push(at);
+        let outer = self.open.last().map_or(0, |o| o.0);
+        let outer = self.whole(outer);
+        for set in sets {
+            let set = self.whole(set);
+            self.joined[set] = outer;
         }
     }
 
     /// Adds a name; false when it is already active in this alternative.
     fn add(&mut self, name: Vec<u32>) -> bool {
-        self.all.insert(name.clone());
-        self.active.last_mut().is_some_and(|a| a.insert(name))
+        if let Some(&last) = self.all.get(&name) {
+            let last = self.whole(last);
+            if self.current[last] {
+                return false;
+            }
+        }
+        let at = self.open.last().map_or(0, |o| o.0);
+        self.all.insert(name, at);
+        true
     }
 }
 
@@ -568,7 +609,7 @@ impl Parser<'_> {
                 || self
                     .forward_names
                     .iter()
-                    .any(|n| !self.names.all.contains(n)));
+                    .any(|n| !self.names.all.contains_key(n)));
         if illegal_forward {
             if self.unicode_mode() || !self.names.all.is_empty() {
                 self.set(Code::InvalidNamedBackReference);
@@ -724,7 +765,7 @@ impl Parser<'_> {
                         return (Token::Atom, Item::Other);
                     }
                     if let Some(name) = name {
-                        if self.names.all.contains(&name) {
+                        if self.names.all.contains_key(&name) {
                             return (Token::Atom, Item::Other);
                         }
                         if self.named_forward_allowed {
