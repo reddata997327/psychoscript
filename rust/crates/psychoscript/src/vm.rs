@@ -3650,7 +3650,12 @@ impl Vm {
                         && self.atoms.bufs[sa as usize].ascii
                         && self.atoms.bufs[sb as usize].ascii
                     {
-                        let r = self.atoms.get(sa).as_bytes() $op self.atoms.get(sb).as_bytes();
+                        let (x, y) = (self.atoms.get(sa).as_bytes(), self.atoms.get(sb).as_bytes());
+                        let (r, read) = (x $op y, x.len().min(y.len()));
+                        // Charged as `less_than` charges it: the strings are read through as far as they agree.
+                        if read >= 64 {
+                            let _ = self.ok_work(read);
+                        }
                         self.stack.pop();
                         self.stack[n - 2] = Slot::pack(Value::Bool(r));
                         continue;
@@ -4659,16 +4664,19 @@ impl Vm {
                         let r = if a.is_num() && b.is_num() {
                             compare(cmp, a.f(), b.f())
                         } else if matches!(cmp, Arith::StrictEq | Arith::StrictNe) {
-                            self.strict_eq(&a.get(), &b.get()) == matches!(cmp, Arith::StrictEq)
+                            self.strict_eq_op(&a.get(), &b.get()) == matches!(cmp, Arith::StrictEq)
                         } else if let (Value::Str(sa), Value::Str(sb)) = (a.get(), b.get())
                             && self.atoms.bufs[sa as usize].ascii
                             && self.atoms.bufs[sb as usize].ascii
                         {
-                            compare(
-                                cmp,
-                                self.atoms.get(sa).as_bytes(),
-                                self.atoms.get(sb).as_bytes(),
-                            )
+                            let (x, y) =
+                                (self.atoms.get(sa).as_bytes(), self.atoms.get(sb).as_bytes());
+                            let (r, read) = (compare(cmp, x, y), x.len().min(y.len()));
+                            // Charged as `less_than` charges it: the strings are read through as far as they agree.
+                            if read >= 64 {
+                                let _ = self.ok_work(read);
+                            }
+                            r
                         } else {
                             let ac = crate::conversion::arith_code(cmp);
                             let r = slow!(code::JUMP_UNLESS, a.get(), b.get(), ac, t);
