@@ -51,6 +51,9 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       parse time. Without it, `yield` is an ordinary binding.
 - [x] Duplicate parameter names in non-strict code bind the last parameter, as in JS (`function f(a, a)` called
       with `(1, 2)` sees `a === 2`).
+- [x] Generated TypeScript global library file (`psychoscript.d.ts`, exported as `psychoscript/globals.d.ts` and as
+      `psychoscript::GLOBALS_DTS` in Rust) for type-checking programs with `"noLib": true` against the exact globals
+      and built-in members psychoscript implements.
 
 ## Values and literals
 

@@ -78,3 +78,6 @@ pub use builtins::regexp::DEFAULT_MAX_REGEX_PATTERN_LENGTH;
 pub fn global_names() -> &'static [&'static str] {
     host::GLOBAL_NAMES
 }
+
+/// The language's built-in globals as a TypeScript library file, intended for use with `"noLib": true`.
+pub const GLOBALS_DTS: &str = include_str!(concat!(env!("OUT_DIR"), "/psychoscript.d.ts"));

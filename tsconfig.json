@@ -9,5 +9,11 @@
     "allowJs": false,
     "noUncheckedIndexedAccess": false,
     "noUnusedLocals": true
-  }
+  },
+  "exclude": [
+    "dist",
+    "psychoscript.d.ts",
+    "rust/crates/psychoscript/psychoscript.d.ts",
+    "rust/crates/psychoscript/src/typed-arrays.d.ts"
+  ]
 }

@@ -39,6 +39,8 @@ const consume = async (dependencies: Record<string, string>, program: string) =>
     }
     await $`node example.mjs`.cwd(consumer)
     await $`bun example.mjs`.cwd(consumer)
+    const dtsPath = path.join(consumer, "node_modules/psychoscript/dist/globals.d.ts")
+    if (!(await Bun.file(dtsPath).exists())) throw new Error("psychoscript/globals.d.ts missing from packed tarball")
   } finally {
     await rm(consumer, { recursive: true, force: true })
   }
