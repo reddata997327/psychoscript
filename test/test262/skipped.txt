@@ -2579,6 +2579,7 @@ language/statements/class/subclass/class-definition-null-proto-this.js  # TypeEr
 language/statements/class/subclass/class-definition-parent-proto-null.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass/default-constructor-2.js  # TypeError: new f(...) is not supported; call f(...) without new instead.
 language/statements/class/subclass/derived-class-return-override-catch-finally-arrow.js  # UnsupportedSyntax: SyntaxError: super() inside an arrow function is not supported. Call super() dire
+language/statements/class/subclass/derived-class-return-override-catch-super-arrow.js  # UnsupportedSyntax: SyntaxError: super() inside an arrow function is not supported. Call super() dire
 language/statements/class/subclass/derived-class-return-override-finally-super-arrow.js  # UnsupportedSyntax: SyntaxError: super() inside an arrow function is not supported. Call super() dire
 language/statements/class/subclass/derived-class-return-override-for-of-arrow.js  # UnsupportedSyntax: SyntaxError: super() inside an arrow function is not supported. Call super() dire
 language/statements/class/subclass/superclass-bound-function.js  # TypeError: Class extends value a function is not a constructor or null.
@@ -2586,6 +2587,7 @@ language/statements/class/subclass/superclass-prototype-setter-constructor.js  #
 language/statements/class/subclass/superclass-prototype-setter-method-override.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass/superclass-static-method-override.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/super/in-constructor-superproperty-evaluation.js  # TypeError: Extending the built-in Object is not supported. Only classes and Error types can be exten
+language/statements/debugger/statement.js  # unsupported syntax DebuggerStatement
 language/statements/for-await-of/async-from-sync-iterator-continuation-abrupt-completion-get-constructor.js  # Actual ["start", "tick 1", "tick 2"] and expected ["start", "tick 1", "tick 2", "catch"] should have
 language/statements/for-await-of/ticks-with-async-iter-resolved-promise-and-constructor-lookup-two.js  # Actual ["pre", "tick 1", "loop", "tick 2", "post"] and expected ["pre", "constructor", "tick 1", "lo
 language/statements/for-await-of/ticks-with-sync-iter-resolved-promise-and-constructor-lookup.js  # Actual ["pre", "tick 1", "tick 2", "loop", "tick 3", "tick 4", "post"] and expected ["pre", "constru

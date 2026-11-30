@@ -845,32 +845,6 @@ impl Vm {
         self.failure(p, msg, DiagnosticKind::ExecutionFailure)
     }
 
-    /// The `SyntaxError` that syntax the language does not support throws when it runs, named by its ESTree node type.
-    #[cold]
-    fn unsupported_syntax(&mut self, kind: &str) -> Value {
-        let p = self.realm.syntax_error_proto;
-        let help = crate::compiler::SUPPORTED_SYNTAX;
-        // The reference's messages for the features that have one, and a message of its own after `!`.
-        let msg = match kind {
-            "PrivateIdentifier" => {
-                "Private class members (#name) are not supported. Use a regular property instead."
-                    .to_owned()
-            }
-            "StaticBlock" => {
-                "Class static blocks are not supported. Assign static fields instead.".to_owned()
-            }
-            "MetaProperty" => "new.target is not supported.".to_owned(),
-            "Super" => "'super' is only supported in class methods.".to_owned(),
-            k if k.starts_with('!') => k[1..].to_owned(),
-            _ => format!("Syntax '{kind}' is not supported. {help}"),
-        };
-        let e = self.failure(p, &msg, DiagnosticKind::UnsupportedSyntax);
-        if let Value::Obj(id) = e {
-            self.host.suggestions.insert(id, vec![help.into()]);
-        }
-        e
-    }
-
     // ---------- fuel and limits ----------
 
     /// A back-edge, a function call or a job.
@@ -3558,13 +3532,6 @@ impl Vm {
                             _ => String::new(),
                         };
                         throw!(self.reference_error(&m));
-                    }
-                    Op::ThrowUnsupported(kind) => {
-                        let kind = match self.consts[kind as usize] {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        };
-                        throw!(self.unsupported_syntax(&kind));
                     }
                     Op::ThrowRange(msg) => {
                         let m = match self.consts[msg as usize] {

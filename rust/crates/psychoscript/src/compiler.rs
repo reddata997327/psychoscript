@@ -1780,12 +1780,24 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    /// Compiles syntax the language does not support, named by its ESTree node type, to a throw at the node: as in
-    /// the reference, it fails only when it runs.
+    /// Fails compilation for syntax the language does not support, named by its ESTree node type, with its source
+    /// offset.
     fn throw_syntax(&mut self, kind: &str, span: oxc_span::Span) -> R<()> {
-        let k = self.str_const(kind);
-        self.emit_at(span.start, Op::ThrowUnsupported(k));
-        Ok(())
+        let msg = match kind {
+            "PrivateIdentifier" => {
+                "Private class members (#name) are not supported. Use a regular property instead."
+            }
+            "StaticBlock" => "Class static blocks are not supported. Assign static fields instead.",
+            "MetaProperty" => "new.target is not supported.",
+            "Super" => "'super' is only supported in class methods.",
+            _ => {
+                return self.throw_message(
+                    &format!("Syntax '{kind}' is not supported. {SUPPORTED_SYNTAX}"),
+                    span,
+                );
+            }
+        };
+        self.throw_message(msg, span)
     }
 
     fn str_const(&mut self, s: &str) -> u32 {
@@ -5623,9 +5635,13 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    /// Throws a SyntaxError of kind UnsupportedSyntax with this message when it runs.
+    /// Fails compilation with `UnsupportedSyntax` and `message` at `span`.
     fn throw_message(&mut self, message: &str, span: oxc_span::Span) -> R<()> {
-        self.throw_syntax(&format!("!{message}"), span)
+        Err(CompileError {
+            kind: DiagnosticKind::UnsupportedSyntax,
+            message: format!("SyntaxError: {message}"),
+            offset: Some(span.start),
+        })
     }
 
     /// Whether `super` here is in a method (through arrows), whose home object it reads.

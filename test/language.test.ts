@@ -387,14 +387,19 @@ describe("runtime.compile", () => {
     )
   })
 
-  test("compiling gives the diagnostic a run would fail with first; unsupported syntax still fails where it runs", async () => {
-    for (const code of ["  ", "return (", "export const x = 1"]) {
+  test("compiling gives the diagnostic a run would fail with first, including unsupported syntax", async () => {
+    for (const code of [
+      "  ",
+      "return (",
+      "export const x = 1",
+      "const a = 1\nif (false) { with ({}) {} }",
+      "class A { #x = 1 }",
+      "function f() { return new.target }",
+    ]) {
       const result = runtime.compile(code)
       if (result.ok) throw new Error(`expected ${JSON.stringify(code)} not to compile`)
       expect(await run(runtime, code)).toEqual({ ok: false, error: result.error, metadata: null })
     }
-    const unsupported = `const a = 1; class A {}`
-    expect(await Effect.runPromise(runtime.execute(compiled(unsupported)))).toEqual(await run(runtime, unsupported))
   })
 
   test("a state saved from a compiled program is its source's, and resumes like it", async () => {

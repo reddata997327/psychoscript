@@ -818,7 +818,7 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       handle a failure the same way regardless of where it originated.
 - [x] Failures raised by the interpreter are `TypeError`s unless JavaScript names them otherwise (`RangeError`,
       `ReferenceError`, `SyntaxError`, `URIError`), so `e instanceof TypeError` and `e.constructor === TypeError`
-      hold. Unsupported syntax reached at runtime is a `SyntaxError`; awaited host failures stay plain `Error`.
+      hold. Unsupported syntax fails at compile time with `UnsupportedSyntax` and its source location; awaited host failures stay plain `Error`.
       Host errors escaping a built-in (`(1).toFixed(200)`) become the same-named program error at the call.
       A failure raised inside a promise a built-in created (`Promise.all(1)`, `Promise.race([])`, a resolution cycle)
       is located at the call that created the promise.

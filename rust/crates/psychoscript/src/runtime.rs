@@ -474,8 +474,8 @@ impl Runtime {
 
     /// Parses and compiles a program once (a single source string, or named [`Sources`](crate::Sources) linked at
     /// compile time), for [`Runtime::program`] and the `execute` methods to run many times without doing it again; or
-    /// the diagnostic a run of it would fail with first (an empty program, a syntax error, an unknown specifier, or a
-    /// cycle). Unsupported syntax still fails where it runs, as from source.
+    /// the diagnostic a run of it would fail with first (an empty program, a syntax error, unsupported syntax, an
+    /// unknown specifier, or a cycle).
     pub fn compile<'c>(&self, code: impl Into<ProgramSource<'c>>) -> Result<Compiled, Diagnostic> {
         self.compile_with(code, &CompileOptions::default())
     }

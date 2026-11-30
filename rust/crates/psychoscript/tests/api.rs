@@ -168,32 +168,30 @@ fn marked_functions_cross_as_markers_and_leave_json() {
 }
 
 #[test]
-fn unsupported_syntax_has_a_location() {
-    let d = run(
-        &Runtime::make(),
-        "const a = 1\nconst B = class { static {} }",
-    )
-    .result
-    .unwrap_err();
+fn unsupported_syntax_has_a_location_at_compile_time() {
+    let rt = Runtime::make();
+    let code = "const a = 1\nconst B = class { static {} }";
+    let d = rt.compile(code).expect_err("compile rejects static block");
     assert_eq!(d.kind, DiagnosticKind::UnsupportedSyntax);
     assert_eq!(d.location, Some((2, 19)));
-    // As the reference reports it, with the orientation it also suggests (the streaming recording checks the
-    // message, not the suggestions).
     assert_eq!(d.suggestions.len(), 1);
     assert_eq!(
         d.message,
         "SyntaxError: Class static blocks are not supported. Assign static fields instead. (line 2, col 19)"
     );
-    // Rethrown, it keeps them.
-    let again = run(
-        &Runtime::make(),
-        "let e; try { class A { static {} } } catch (x) { e = x }\nthrow e",
-    )
-    .result
-    .unwrap_err();
-    assert_eq!(again.kind, DiagnosticKind::UnsupportedSyntax);
-    assert_eq!(again.location, Some((1, 24)));
-    assert_eq!(again.suggestions, d.suggestions);
+    let exec_err = run(&rt, code).result.unwrap_err();
+    assert_eq!(exec_err.kind, d.kind);
+    assert_eq!(exec_err.location, d.location);
+    assert_eq!(exec_err.message, d.message);
+    assert_eq!(exec_err.suggestions, d.suggestions);
+
+    // Unreached unsupported syntax fails at compile time too.
+    let unreached = rt
+        .compile("const f = () => { if (false) debugger }")
+        .expect_err("compile rejects unreached debugger");
+    assert_eq!(unreached.kind, DiagnosticKind::UnsupportedSyntax);
+    assert_eq!(unreached.location, Some((1, 30)));
+    assert_eq!(unreached.suggestions, d.suggestions);
 }
 
 #[test]

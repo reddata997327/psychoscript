@@ -210,5 +210,5 @@ Known differences:
 
 Rules: pure Rust and few dependencies, no `unsafe` (outside the `thread_clock` module, whose blocks are each one
 documented OS call; psychoscript-mobile's FFI, JNI and surfaces are its only other `unsafe`, each with its `SAFETY`
-comment), never panic on user input, and unsupported syntax throws `UnsupportedSyntax` with a location where
-it runs.
+comment), never panic on user input, and unsupported syntax fails at compile time with `UnsupportedSyntax` and its
+source location.

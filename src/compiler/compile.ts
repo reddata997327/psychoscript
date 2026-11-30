@@ -41,7 +41,7 @@ import type {
   WhileStatement,
   YieldExpression,
 } from "acorn"
-import { type AstNode, supportedSyntaxMessage } from "../runtime/model.js"
+import { type AstNode, type Diagnostic, formatLocation, sourceLocation, supportedSyntaxMessage } from "../runtime/model.js"
 import { nodeId, type Source } from "../runtime/source.js"
 import { Code, CodeBuilder, CodeSizeOverflow, hashOf, type Label } from "../code.js"
 import {
@@ -70,6 +70,13 @@ import {
   supportedClassMember,
   defaultSuperCalls,
 } from "./scope.js"
+
+/** Raised by the compiler when a program contains syntax the language does not support. */
+export class CompileError extends Error {
+  constructor(readonly diagnostic: Diagnostic) {
+    super(diagnostic.message)
+  }
+}
 
 /** Each binary operator as the op and `a` operand that apply it. */
 const BinaryOps: Readonly<Record<string, readonly [OpCode, number]>> = {
@@ -258,14 +265,19 @@ const compileFunctionBody = (
     builder.unreachable()
   }
 
-  const emitUnsupported = (kindName: string, node: AstNode): void =>
-    emitThrowError(
-      {
-        type: "SyntaxError",
-        message: unsupportedFeatureMessages[kindName] ?? `Syntax '${kindName}' is not supported. ${supportedSyntaxMessage}`,
-        kind: "UnsupportedSyntax",
-        suggestions: [supportedSyntaxMessage],
-      },
+  const failUnsupported = (message: string, node: AstNode): never => {
+    const location = node.loc ? sourceLocation(node, source.moduleName) : undefined
+    throw new CompileError({
+      kind: "UnsupportedSyntax",
+      message: `SyntaxError: ${message}${formatLocation(location)}`,
+      ...(location ? { location } : {}),
+      suggestions: [supportedSyntaxMessage],
+    })
+  }
+
+  const emitUnsupported = (kindName: string, node: AstNode): never =>
+    failUnsupported(
+      unsupportedFeatureMessages[kindName] ?? `Syntax '${kindName}' is not supported. ${supportedSyntaxMessage}`,
       node,
     )
 
@@ -300,17 +312,13 @@ const compileFunctionBody = (
   // A derived constructor's `this` binding: SUPER_BIND writes it in place.
   const thisOperand = (): [number, number] => [fnInfo.thisDecl!.captured ? 1 : 0, fnInfo.thisDecl!.slot]
 
-  // `super.x` parses inside object methods but is not supported. Code after the error is unreachable, so it emits nothing.
+  // `super.x` parses inside object methods but is not supported.
   // `construct` names the unsupported use when `super` itself is in a class method.
   const unsupportedSuper = (node: MemberExpression, construct?: string): boolean => {
     if (node.object.type !== "Super") return false
-    if (construct && analysis.superRefs.has(node.object)) emitUnsupportedSuper(`${construct} is not supported.`, node.object)
-    else emitUnsupported("Super", node.object)
-    return true
+    if (construct && analysis.superRefs.has(node.object)) return failUnsupported(`${construct} is not supported.`, node.object)
+    return emitUnsupported("Super", node.object)
   }
-
-  const emitUnsupportedSuper = (message: string, node: AstNode): void =>
-    emitThrowError({ type: "SyntaxError", message, kind: "UnsupportedSyntax", suggestions: [supportedSyntaxMessage] }, node)
 
   const putKind = (decl: Decl, isInit: boolean) =>
     isInit ? PutKind.INIT : decl.mutable ? PutKind.ASSIGN : PutKind.CONST
@@ -712,11 +720,83 @@ const compileFunctionBody = (
     builder.mark(endLabel)
   }
 
+  // Rejects unsupported syntax in dead statements (after return/throw/break/continue) without emitting bytecode.
+  // Nested functions and class method/field bodies are compiled separately by `compileSource`.
+  const checkDead = (node: AstNode, inPattern = false): void => {
+    if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression") {
+      return
+    }
+    if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
+      const cls = node as ClassNode
+      const unsupported = cls.body.body.find((member) => !supportedClassMember(member))
+      if (unsupported) emitUnsupported(classSyntaxName(unsupported), unsupported)
+      if (cls.superClass) checkDead(cls.superClass)
+      for (const member of cls.body.body) {
+        if ((member.type === "MethodDefinition" || member.type === "PropertyDefinition") && member.computed) {
+          checkDead(member.key)
+        }
+      }
+      return
+    }
+    if (node.type === "CallExpression" && (node as CallExpression).callee.type === "Super") {
+      if ((fnInfo.flags & CodeFlags.DERIVED) === 0) {
+        if (fnInfo.node.type === "ArrowFunctionExpression") {
+          failUnsupported(
+            "super() inside an arrow function is not supported. Call super() directly in the constructor.",
+            (node as CallExpression).callee,
+          )
+        }
+        emitUnsupported("Super", (node as CallExpression).callee)
+      }
+      for (const arg of (node as CallExpression).arguments) checkDead(arg)
+      return
+    }
+    if (node.type === "MemberExpression" && (node as MemberExpression).object.type === "Super") {
+      const mem = node as MemberExpression
+      if (inPattern) unsupportedSuper(mem, "Destructuring into super.x")
+      if (!analysis.superRefs.has(mem.object)) emitUnsupported("Super", mem.object)
+      if (mem.computed) checkDead(mem.property)
+      return
+    }
+    if (
+      node.type === "WithStatement" ||
+      node.type === "DebuggerStatement" ||
+      node.type.startsWith("Export") ||
+      node.type === "MetaProperty" ||
+      node.type === "PrivateIdentifier" ||
+      node.type === "Super"
+    ) {
+      emitUnsupported(node.type, node)
+    }
+    const nextInPattern = inPattern || node.type === "ArrayPattern" || node.type === "ObjectPattern"
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "loc" || key === "start" || key === "end" || key === "type") continue
+      // A member target's object and key, a default and a computed key are plain expressions again.
+      const childInPattern =
+        node.type === "MemberExpression" ||
+        (node.type === "AssignmentPattern" && key === "right") ||
+        (node.type === "Property" && key === "key") ||
+        (node.type === "AssignmentExpression" && key === "left")
+          ? false
+          : nextInPattern || ((node.type === "ForOfStatement" || node.type === "ForInStatement") && key === "left")
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item && typeof item === "object" && "type" in item) checkDead(item as AstNode, childInPattern)
+        }
+      } else if (value && typeof value === "object" && "type" in value) {
+        checkDead(value as AstNode, childInPattern)
+      }
+    }
+  }
+
   // --- Statements ---
   const compileStatement = (stmt: Statement | ModuleDeclaration): void => {
     const labels = pendingLabels
     pendingLabels = undefined
-    if (builder.depth < 0) return
+    if (builder.depth < 0) {
+      checkDead(stmt)
+      return
+    }
     const compile = statements[stmt.type] as ((node: typeof stmt, labels?: Set<string>) => void) | undefined
     if (compile) compile(stmt, labels)
     else emitUnsupported(stmt.type, stmt)
@@ -1584,7 +1664,7 @@ const compileFunctionBody = (
   const compileSuperCall = (node: CallExpression): void => {
     if ((fnInfo.flags & CodeFlags.DERIVED) === 0)
       return fnInfo.node.type === "ArrowFunctionExpression"
-        ? emitUnsupportedSuper("super() inside an arrow function is not supported. Call super() directly in the constructor.", node.callee)
+        ? failUnsupported("super() inside an arrow function is not supported. Call super() directly in the constructor.", node.callee)
         : emitUnsupported("Super", node.callee)
     const spread = defaultSuperCalls.has(node)
       ? (compileExpression((node.arguments[0] as SpreadElement).argument), true)

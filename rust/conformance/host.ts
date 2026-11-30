@@ -393,6 +393,16 @@ return [thrown instanceof RangeError, thrown.message, sent instanceof Promise, a
   { code: `  `, compiled: true },
   { code: `return (`, compiled: true },
   { code: `export const x = 1`, compiled: true },
+  { code: `if (false) { with ({}) {} }`, compiled: true },
+  { code: `class A { #x = 1 }`, compiled: true },
+  { code: `function f() { return 1; const A = class { #x = 1 } }`, compiled: true },
+  { code: `class A { static {} }`, compiled: true },
+  { code: `function f() { return new.target }`, compiled: true },
+  { code: `class A {}; class B extends A { constructor() { const f = () => super(); f() } }`, compiled: true },
+  { code: `class A {}; class B extends A { m() { [super.x] = [1] } }`, compiled: true },
+  // Unreached code is checked as reached code is: a loop target is a destructuring target, a member target's key is not.
+  { code: `class A {}; class B extends A { m() { return 1; for (super.x of []) {} } }`, compiled: true },
+  { code: `class A {}; class B extends A { m() { return 1; [this[super.x]] = [1] } } return new B().m()`, compiled: true },
 ]
 const suspensions: Array<Entry> = [
   // run.metadata across a suspend; the globals are made again on resume.

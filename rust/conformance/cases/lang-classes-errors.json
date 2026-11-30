@@ -49,26 +49,6 @@
     ],
     [
       "threw",
-      "SyntaxError",
-      "Private class members (#name) are not supported. Use a regular property instead."
-    ],
-    [
-      "threw",
-      "SyntaxError",
-      "Private class members (#name) are not supported. Use a regular property instead."
-    ],
-    [
-      "threw",
-      "SyntaxError",
-      "Class static blocks are not supported. Assign static fields instead."
-    ],
-    [
-      "threw",
-      "SyntaxError",
-      "new.target is not supported."
-    ],
-    [
-      "threw",
       "TypeError",
       "f is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object."
     ],
@@ -91,16 +71,6 @@
       "threw",
       "ReferenceError",
       "Super constructor may only be called once"
-    ],
-    [
-      "threw",
-      "SyntaxError",
-      "super() inside an arrow function is not supported. Call super() directly in the constructor."
-    ],
-    [
-      "threw",
-      "SyntaxError",
-      "Destructuring into super.x is not supported."
     ],
     [
       "threw",
