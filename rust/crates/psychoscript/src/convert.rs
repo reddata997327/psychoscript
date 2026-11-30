@@ -63,6 +63,8 @@ const CLOCK_BYTES: usize = 1 << 20;
 #[derive(Clone, Copy)]
 pub(crate) enum CrossScope<'a> {
     Label(&'a str),
+    /// A label written only when a bound fails, as a host value's path is.
+    Path(&'a dyn std::fmt::Display),
     Arg(&'a str, usize),
 }
 
@@ -195,6 +197,9 @@ impl CrossBudget {
         self.exceeded = true;
         let msg = match scope {
             CrossScope::Label(label) => {
+                format!("{label} exceeds the maximum {kind} of {max} {unit}.")
+            }
+            CrossScope::Path(label) => {
                 format!("{label} exceeds the maximum {kind} of {max} {unit}.")
             }
             CrossScope::Arg(callee, arg) => {
