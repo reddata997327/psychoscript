@@ -21,8 +21,6 @@ fn shared_dag_22_times_fails_with_range_error_before_host_call() {
     let rt = Runtime::make()
         .limits(Limits {
             max_heap_bytes: Some(32 << 20),
-            slice_ms: Some(100),
-            clock: Clock::ThreadCpu,
             max_value_nodes: Some(10_000),
             ..Limits::default()
         })
