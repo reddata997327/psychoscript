@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bytecode::{Program, SourceMeta};
 use crate::compiler::{self, SharedCompile};
+use crate::run::MAX_TYPESCRIPT_LEVELS;
 use crate::runtime::Module;
 use crate::strings::Strings;
 use crate::{Diagnostic, DiagnosticKind};
@@ -242,11 +243,12 @@ pub(crate) fn compile_linked(
     atoms: &mut Strings,
     max_source_bytes: usize,
 ) -> Result<(Program, Vec<Source>), Diagnostic> {
-    let total: usize = input
+    // The limit of a single source (`run::compile`), on the sources of the program together.
+    let bytes = input
         .sources
         .iter()
-        .fold(0, |acc, f| acc.saturating_add(f.code.len()));
-    if total > max_source_bytes {
+        .fold(0usize, |n, s| n.saturating_add(s.code.len()));
+    if bytes > max_source_bytes {
         return Err(diag(
             DiagnosticKind::ParseError,
             format!("Program is larger than {max_source_bytes} bytes."),
@@ -255,27 +257,43 @@ pub(crate) fn compile_linked(
             None,
         ));
     }
-    // The stack a single source gets (`run::compile`), for each source the program may be linked from, its own and
-    // the runtime's, imported or not: one thread parses and compiles them all, so it has the stack the deepest of
-    // them needs.
+    // And its bound on nesting, on each source the program may be linked from, its own and the runtime's, imported
+    // or not: one thread parses and compiles them all, so it has the stack the deepest of them needs.
     let own = input
         .sources
         .iter()
-        .map(|s| (s.code.as_str(), s.typescript));
+        .map(|s| (s.name.as_str(), s.code.as_str(), s.typescript));
     let runtime = runtime_modules.iter().filter_map(|(name, m)| match m {
         Module::Source {
             code, typescript, ..
         } => Some((
+            name.as_str(),
             code.as_str(),
             typescript.unwrap_or_else(|| is_ts_name(name)),
         )),
         Module::Global { .. } => None,
     });
-    let levels = own
-        .chain(runtime)
-        .map(|(code, typescript)| crate::nesting::bound(code, typescript || program_typescript))
-        .max()
-        .unwrap_or(0);
+    let mut levels = 0;
+    let mut typescript_squares = 0usize;
+    for (name, code, typescript) in own.chain(runtime) {
+        let typescript = typescript || program_typescript;
+        let deep = crate::run::compile_levels(code, typescript).filter(|&deep| {
+            if typescript {
+                typescript_squares = typescript_squares.saturating_add(deep.saturating_mul(deep));
+            }
+            typescript_squares <= MAX_TYPESCRIPT_LEVELS * MAX_TYPESCRIPT_LEVELS
+        });
+        let Some(deep) = deep else {
+            return Err(diag(
+                DiagnosticKind::ParseError,
+                format!("SyntaxError: Module \"{name}\" is nested too deeply to compile."),
+                Some(name),
+                None,
+                None,
+            ));
+        };
+        levels = levels.max(deep);
+    }
     crate::run::on_compile_stack(levels, || {
         link(input, program_typescript, runtime_modules, atoms)
     })

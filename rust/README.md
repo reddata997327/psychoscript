@@ -224,10 +224,22 @@ Known differences:
   thread with the stack its nesting needs, by a bound read from its bytes (`nesting.rs`). A program bounded past
   `MAX_COMPILE_LEVELS` (65,536; the bound takes each token of the longest item at each depth for a level, so it is
   far above the 2,000 levels the compiler takes) is refused before it is parsed: what a hostile source costs to
-  refuse doesn't grow with its depth. A regular expression literal has its flags and its syntax checked, in time by
-  its length, and is compiled where the program evaluates it, within that run's limits: a compile takes time by what
-  a pattern holds, and nothing limits a program's compile. So a literal that is valid syntax and that the regex
-  compiler refuses (more than 65,535 loops) throws its `SyntaxError` when it is evaluated.
+  refuse doesn't grow with its depth. Every source is bounded so before it is parsed: a program's own, each source
+  of a linked program, imported or not, and the source modules of its runtime, which one thread then parses and
+  compiles with the stack the deepest of them needs. The refusal of a linked program names the module. The linker
+  walks a chain of imports in a loop, so its length takes no stack. A TypeScript source is bounded as one: a `<`
+  may open a list of types, in which neither a comma nor a line break ends what the bound counts together, and a
+  type may follow `keyof`, `as` or `extends` on the next line. The TypeScript parser also tries a reading and
+  gives it up (type arguments after a `<`, an arrow function after `? (`), and then reads what follows a second
+  time, so a chain of those costs time and memory by the square of what the bound counts: 4,000 comparisons
+  `a < b < b`, 16 KB, took 1.8 s and 1 GiB. So TypeScript is refused past `MAX_TYPESCRIPT_LEVELS` (4,096), counted
+  over a program's TypeScript sources together as the sum of the squares of their levels; at that bound the
+  comparisons take 0.6 s and 265 MiB. JavaScript has one such form that is known, which only `MAX_COMPILE_LEVELS`
+  bounds: `({a = ` nested 4,000 deep, 24 KB, takes 3.3 s and 1.3 GiB, and is then refused as a syntax error. A
+  regular expression literal has its flags and its syntax checked, in time by its length, and is compiled where the
+  program evaluates it, within that run's limits: a compile takes time by what a pattern holds, and nothing limits
+  a program's compile. So a literal that is valid syntax and that the regex compiler refuses (more than 65,535
+  loops) throws its `SyntaxError` when it is evaluated.
 - Layout: `crates/psychoscript` (compiler on `oxc_parser`, VM, standard library, host functions, snapshots, and
   `thread_clock`: a thread's CPU time, read on it or from another thread, for hosts too), `crates/psychoscript-gpu`
   (GPU canvases: a program's WebGPU batches checked and replayed on a host's `wgpu` device, its `README.md`),

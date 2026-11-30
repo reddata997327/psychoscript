@@ -36,6 +36,13 @@ pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
 /// The bound counts a level for each token of the longest item at each depth, so this is far above what a program
 /// that compiles needs: of 35 minified bundles, up to 1.1 MB, the deepest was bounded at 591.
 pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
+/// The same for TypeScript, over the TypeScript sources of a program together: the sum of the squares of their
+/// levels is at most the square of this. Where a `<` may open type arguments, or a `(` after `?` an arrow function,
+/// the TypeScript parser tries that reading and, when it fails, reads what follows a second time, so a chain of
+/// them costs time and memory by the square of its length, which is what the bound counts: 4,000 comparisons
+/// `a < b < b` (16 KB, bounded at 8,000) took 1.8 s and 1 GiB in a release build, and at this bound take 0.6 s and
+/// 265 MiB. Of 4,187 TypeScript sources (48 MB), the deepest was bounded at 551.
+pub const MAX_TYPESCRIPT_LEVELS: usize = 1 << 12;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
 /// a copy of, so a run of it is the same as a run of its source. Cheap to clone, and shared across threads.
@@ -227,9 +234,25 @@ pub fn compile(
     let short = code.len().saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
     let levels = match short {
         true => code.len(),
-        false => nesting::bound(code, typescript),
+        false => compile_levels(code, typescript).ok_or_else(|| CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: "SyntaxError: Program is nested too deeply to compile.".into(),
+            offset: None,
+        })?,
     };
     on_compile_stack(levels, || compiler::compile(code, typescript, atoms))?
+}
+
+/// The levels of nesting a source is parsed and compiled with, by [`nesting::bound`], or `None` for one bounded
+/// past [`MAX_COMPILE_LEVELS`] ([`MAX_TYPESCRIPT_LEVELS`] as TypeScript), which is refused unparsed. Every source
+/// goes through here before it is parsed: a program's own, each source of a linked program, and the source modules
+/// of its runtime.
+pub(crate) fn compile_levels(code: &str, typescript: bool) -> Option<usize> {
+    let most = match typescript {
+        true => MAX_TYPESCRIPT_LEVELS,
+        false => MAX_COMPILE_LEVELS,
+    };
+    Some(nesting::bound(code, typescript)).filter(|&levels| levels <= most)
 }
 
 /// Runs a compile of sources nested no deeper than `levels`: on the caller's thread when that fits in the run's
@@ -241,13 +264,6 @@ pub(crate) fn on_compile_stack<T: Send>(
     let need = levels.saturating_mul(COMPILE_STACK_PER_LEVEL);
     if need <= RUN_STACK_BUDGET {
         return Ok(compile());
-    }
-    if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
-        return Err(CompileError {
-            kind: DiagnosticKind::ParseError,
-            message: "SyntaxError: Program is nested too deeply to compile.".into(),
-            offset: None,
-        });
     }
     std::thread::scope(|s| {
         let thread = std::thread::Builder::new()

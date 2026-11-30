@@ -38,7 +38,8 @@ pub struct Limits {
     /// [`Sources`](crate::Sources) together; `None` (the default) is
     /// [`DEFAULT_MAX_SOURCE_BYTES`](crate::DEFAULT_MAX_SOURCE_BYTES) (256 KiB). It bounds what compiling can cost:
     /// the parser recurses once a level of syntax, a source nests no deeper than it has bytes, and the stack for it is
-    /// made to fit. A single source nested past 65,536 levels is refused before it is parsed, whatever this is.
+    /// made to fit. A source nested past 65,536 levels (4,096 as TypeScript) is refused before it is parsed, whatever
+    /// this is.
     pub max_source_bytes: Option<usize>,
     /// What `timeout_ms` and `slice_ms` count; [`Clock::Wall`] by default.
     pub clock: Clock,
