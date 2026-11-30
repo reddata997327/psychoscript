@@ -292,6 +292,7 @@ impl ForOf for ArrayFromIterable {
         if mapper == Slot::UNDEF {
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.push(x);
+                vm.heap.mark_contained(x);
             }
             return Ok(Flow::Next);
         }
@@ -306,8 +307,10 @@ impl ForOf for ArrayFromIterable {
 
     fn returned(vm: &mut Vm, fr: Frame, r: Slot) -> Result<Flow, Value> {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
+        let v = r.get();
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-            items.push(r.get());
+            items.push(v);
+            vm.heap.mark_contained(v);
         }
         Ok(Flow::Next)
     }
@@ -557,8 +560,10 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
     let mut i = fr.index(vm, 4);
     match input {
         Input::Returned(r) => {
+            let v = r.get();
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.push(r.get());
+                items.push(v);
+                vm.heap.mark_contained(v);
             }
             fuel::step(vm)?;
             i += 1;
@@ -597,7 +602,9 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return Err(vm.range_error("Invalid array length."));
     }
     items.extend_from_slice(args);
-    Ok(Value::Num(items.len() as f64))
+    let len = items.len();
+    vm.heap.mark_contained_slice(args);
+    Ok(Value::Num(len as f64))
 }
 
 /// `push` on a sparse array: each value is a far element, up to the largest length an array may have.
@@ -656,7 +663,9 @@ fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     }
     let items = array_items(vm, id)?;
     items.splice(0..0, args.iter().cloned());
-    Ok(Value::Num(items.len() as f64))
+    let len = items.len();
+    vm.heap.mark_contained_slice(args);
+    Ok(Value::Num(len as f64))
 }
 
 fn a_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -718,6 +727,7 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         vm.check_work(n + insert.len())?;
         let growth = insert.len() as i64 - count as i64;
         charge_growth(vm, growth);
+        vm.heap.mark_contained_slice(&insert);
         let items = items_mut(vm, id, Some(growth))?;
         let removed: Vec<Value> = items.splice(start..start + count, insert).collect();
         Ok(vm.new_array(removed))
@@ -1357,6 +1367,7 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
                 .map(|o| &mut vm.heap[o as usize].kind)
             {
                 out[i] = r;
+                vm.heap.mark_contained(r);
             }
             None
         }
@@ -1369,6 +1380,7 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
                     .map(|o| &mut vm.heap[o as usize].kind)
             {
                 out.push(v);
+                vm.heap.mark_contained(v);
             }
             None
         }
@@ -2138,6 +2150,7 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
                 }
                 r => flat.push(r),
             }
+            vm.heap.mark_contained_slice(&flat);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.extend(flat);
             }
@@ -2185,6 +2198,9 @@ fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         if e > s {
             vm.check_work(e - s)?;
             array_items(vm, id)?[s..e].fill(v);
+        }
+        if s < e {
+            vm.heap.mark_contained(v);
         }
         Ok(this)
     })
