@@ -77,6 +77,7 @@ Only Rust has:
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
 - Owned runs that stay on the calling thread: [`Runtime`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs) clones cheaply, [`Program`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/program.rs) holds a clone so it is `'static`, and `Runtime::offload(false)` keeps a run driven as a future on the thread that polls it, without starting a worker thread, so CPU time counts there.
 - Locations and call stacks on budget stops and diagnostics: [`Diagnostic::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) and [`Diagnostic::stack`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) carry the line and caller frames where `SliceExceeded`, `TimeoutExceeded`, `MemoryLimitExceeded`, and uncaught errors stopped (respecting `Runtime::program_lines`).
+- Optional `intl` feature (on by default): gates the ICU4X crates (`icu_calendar`, `icu_collator`, `icu_datetime`, `icu_decimal`, `fixed_decimal`, `icu_locale_core`, `icu_time`, `writeable`). Building with `default-features = false` drops the ICU4X code and compiled CLDR data; `Date`/`Number`/`BigInt` `toLocale*String` then ignore locale and options and format as `en-US`, and `String.prototype.localeCompare` compares UTF-16 code units.
 
 Only TypeScript has:
 
@@ -99,7 +100,9 @@ Run from `rust/`, after `bun install` at the repository root:
 ```sh
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p psychoscript --no-default-features --all-targets -- -D warnings
 cargo test --locked --workspace                                         # includes every conformance recording
+cargo test --locked -p psychoscript --no-default-features               # without ICU4X (en-US / code-unit fallback)
                                             # on a Mac: --features psychoscript-gpu/metal (its GPU tests, else Vulkan)
 PSYCHOSCRIPT_ROUNDTRIP=1 cargo test --locked -p psychoscript-bench --test conformance
 bash test262/run.sh                                                     # test262, both ways
