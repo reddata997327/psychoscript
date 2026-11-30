@@ -582,3 +582,96 @@ fn small_object_fast_paths_preserve_edge_cases() {
         ])
     );
 }
+
+#[test]
+fn sort_fast_path_preserves_bound_comparators() {
+    let rt = Runtime::make();
+    let outcome = run(
+        &rt,
+        r#"function cmp(sign, a, b) { return sign * (a - b) }
+        return [
+            [3, 1, 4, 2].sort(cmp.bind(null, 1)),
+            [3, 1, 4, 2].sort(cmp.bind(null, -1)),
+        ]"#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([[1, 2, 3, 4], [4, 3, 2, 1]]));
+}
+
+// A comparator the sort calls directly returns numbers in place (`Op::Return`); one that takes rest arguments never
+// does. Both see the same pairs in the same order, whatever the comparator answers, and sort alike.
+#[test]
+fn sort_fast_path_compares_the_pairs_the_slow_path_does() {
+    let outcome = run(
+        &Runtime::make(),
+        r#"const out = []
+        for (const n of [2, 3, 8, 33, 100]) {
+            const data = Array.from({ length: n }, (_, i) => (i * 7919) % 101)
+            // Inconsistent on purpose, with zeros, NaN, -0 and non-numbers among its answers.
+            const answer = (a, b) => {
+                const k = (a * 7 + b * 13) % 9
+                return k === 0 ? NaN : k === 1 ? -0 : k === 2 ? a > b : k === 3 ? "1" : k - 6
+            }
+            const fast = [], slow = []
+            const x = data.slice().sort((a, b) => { fast.push(a, b); return answer(a, b) })
+            const y = data.slice().sort((...r) => { slow.push(r[0], r[1]); return answer(r[0], r[1]) })
+            out.push(fast.length > 0 && fast.join() === slow.join() && x.join() === y.join())
+        }
+        return [out, [1, 2, 3, 4, 5].sort(() => 1), [1, 2, 3, 4, 5].sort(() => NaN), [3, 1, 2].sort((a, b) => a - b)]"#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            [true, true, true, true, true],
+            [5, 4, 3, 2, 1],
+            [1, 2, 3, 4, 5],
+            [1, 2, 3]
+        ])
+    );
+}
+
+// The comparator's frame is entered anew for every pair: its locals and a parameter past the two arguments start
+// undefined, a closure keeps the pair of its own call, and a `finally` runs each time.
+#[test]
+fn sort_fast_path_starts_each_comparison_in_a_fresh_frame() {
+    let outcome = run(
+        &Runtime::make(),
+        r#"const stale = [], kept = []
+        let finals = 0
+        const sorted = [5, 3, 8, 1, 9, 2, 7, 4, 6, 0].sort(function (a, b, extra) {
+            var seen
+            if (seen !== undefined || extra !== undefined) stale.push([a, b])
+            seen = extra = a
+            kept.push([() => a - b, a - b])
+            try { return a - b } finally { finals++ }
+        })
+        return [sorted, stale, kept.length === finals, kept.every(([f, want]) => f() === want)]"#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [], true, true])
+    );
+}
+
+// `<`, `>`, `<=` and `>=` on two strings, as values and as branch conditions: ASCII compares bytes, anything else
+// UTF-16 code units, where U+FFFF sorts after an astral character, whose UTF-8 sorts last.
+#[test]
+fn string_comparisons_order_by_utf16_code_unit() {
+    let outcome = run(
+        &Runtime::make(),
+        r#"const pairs = [["a", "b"], ["b", "a"], ["a", "a"], ["", "a"], ["Z", "a"], ["a", "ab"], ["\u{1F600}", "\uFFFF"], ["\uFFFF", "\u{1F600}"], ["a", "\u00e9"], ["\u00e9", "z"]]
+        return pairs.map(([x, y]) => {
+            let branch = ""
+            if (x < y) branch += "<"
+            if (x > y) branch += ">"
+            if (x <= y) branch += "l"
+            if (x >= y) branch += "g"
+            const v = [x < y, x > y, x <= y, x >= y]
+            const value = (v[0] ? "<" : "") + (v[1] ? ">" : "") + (v[2] ? "l" : "") + (v[3] ? "g" : "")
+            return branch === value ? branch : [branch, value]
+        })"#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!(["<l", ">g", "lg", "<l", "<l", "<l", "<l", ">g", "<l", ">g"])
+    );
+}
