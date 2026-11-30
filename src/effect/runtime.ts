@@ -18,12 +18,12 @@ import {
   SuspendError,
   type Suspended,
 } from "../runtime/execute.js"
-import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
+import { type CompileOptions, type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
 import { SnapshotError } from "../snapshot/snapshot.js"
 
 export { Compiled, SuspendError }
 export type { Outcome, Result, Run, Suspended }
-export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
+export type { CompileOptions, Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
 
 /** A reusable confined runtime over host globals. */
 export type Runtime<R = never> = {
@@ -37,6 +37,7 @@ export type Runtime<R = never> = {
    */
   readonly compile: (
     code: string,
+    options?: CompileOptions,
   ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -81,13 +82,13 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
   type R = Services<G>
   const setup = { ...makeSetup<R>(options), adapt }
   const program = (code: string | Compiled, programOptions?: ProgramOptions): Program<R> =>
-    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
+    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript)))
   return {
     execute: (code, programOptions) =>
       Effect.flatMap(Effect.context<R>(), (services) =>
         fromPromise((signal) =>
           finishExecution(
-            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
+            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript)).run({
               signal,
               context: services,
             }),

@@ -16,11 +16,11 @@ import {
   SuspendError,
   type Suspended,
 } from "./runtime/execute.js"
-import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
+import { type CompileOptions, type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
 
 export { Compiled, SuspendError }
 export type { Outcome, Result, Run, Suspended }
-export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
+export type { CompileOptions, Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
 
 /** How one run is stopped: aborting `signal` makes it reject with an `AbortError`. */
 export type RunOptions = {
@@ -45,6 +45,7 @@ export type Runtime = {
    */
   readonly compile: (
     code: string,
+    options?: CompileOptions,
   ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -77,7 +78,7 @@ export type Program = {
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime => {
   const setup = makeSetup<never>(options)
   const start = (code: string | Compiled, programOptions?: ProgramOptions) =>
-    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
+    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript))
   return {
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),

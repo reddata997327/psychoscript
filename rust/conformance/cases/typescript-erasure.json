@@ -1,0 +1,13 @@
+{
+  "bindings": {},
+  "typescript": true,
+  "ok": true,
+  "value": {
+    "kind": "ok",
+    "hasGhost": false,
+    "sum": 30,
+    "generic": "ts"
+  },
+  "logs": [],
+  "metadata": null
+}
