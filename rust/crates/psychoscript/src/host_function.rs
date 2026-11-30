@@ -90,6 +90,15 @@ impl HostString {
         Self::from_utf16(&crate::strings::units_of(text))
     }
 
+    /// The string's byte length for `Limits::max_value_string_bytes`: UTF-8 bytes when well formed, UTF-16 bytes
+    /// when holding an unpaired surrogate.
+    pub(crate) fn byte_len(&self) -> usize {
+        match &self.0 {
+            Text::Utf8(s) => s.len(),
+            Text::Utf16(units) => units.len() * 2,
+        }
+    }
+
     /// The string as a run's text: its carrier form when it has an unpaired surrogate or a `MARK`.
     pub(crate) fn to_run_text(&self) -> String {
         match &self.0 {
