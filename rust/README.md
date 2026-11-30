@@ -67,6 +67,8 @@ Only Rust has:
 - Located host errors: [`HostError::located`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs) (`HostValue::Located`), caught as a standard error at the call, with the host error's own fields.
 - The program's own lines: [`Runtime::program_lines`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs); an error raised in the host's code around them (a prelude), or by a host function called from there, is located at the nearest frame of the program, as is [`Call::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs).
 - Always-on typed arrays: `ArrayBuffer`, `Uint16Array`, `Uint32Array`, `Int32Array`, `Float32Array`, `Float64Array`, as [`HostValue::TypedArray`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs): lent without a copy to sync host functions, copied for async and durable ones.
+- Regular expressions the run's limits stop: a search stops at `timeout_ms` or `slice_ms`, whatever it spends its time on, and so does the parse of a pattern (see Design, and Known issues for the rest of a compile); the reference's, its host engine's, can't be interrupted.
+- A cap on a regular expression's pattern: [`Limits::max_regex_pattern_length`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), in UTF-16 code units; a longer pattern is a `SyntaxError` where the program makes it. By default 64 KiB for a run with `timeout_ms` or `slice_ms`, and none for a run without.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
 
 Only TypeScript has:
@@ -143,8 +145,11 @@ Known differences:
 
 ## Known issues
 
-- A regular expression's backtracking can't be interrupted: one match (`/(a|a)*b/` on a long run of `a`s) runs past
-  `timeout_ms` and `slice_ms`, as in the reference. `regress` has no step budget; bound untrusted patterns or inputs.
+- A regular expression's compile is checked against `timeout_ms` and `slice_ms` while the pattern is parsed, not
+  after: what was parsed is optimized and emitted for a time that goes by the pattern's length. A run with a time
+  limit holds a pattern to 64 KiB by default (`Limits::max_regex_pattern_length`), where that part takes 26 ms for
+  alternatives; raised to the 1 MiB every pattern is held to, it takes 0.7 s. The memory a compile takes and a
+  compiled pattern holds is not in `max_heap_bytes`.
 - A saved state changed since it was saved is refused (its header holds a hash of it), but resuming doesn't validate a
   forged one in full and may panic (in safe Rust): store saved states as you would code.
 - On wasm32, a run driven as a future that waits on a host call notices its timeout only when it is next polled.
@@ -157,6 +162,17 @@ Known differences:
   run's own while host code is always handed back to the executor, in the same order. On wasm32, without threads, the
   run yields to its executor there instead, and a thread can't wait: a synchronous run waiting on host work that
   isn't ready, or a sync host function's `Returned::Block` work, ends in an `ExecutionFailure` saying so.
+- **Regular expressions:** when `timeout_ms` or `slice_ms` is set, a search counts its steps (`regress` counts
+  each instruction and each backtrack, and a run of characters by its length) and asks the run every 2^14 of them
+  whether its limits (including `Clock::ThreadCpu`) let it go on. That stops a search with `TimeoutExceeded` or
+  `SliceExceeded` whatever it spends its time on: backtracking without end (`/(a+)+$/` or `/(a|a)*b/` on a long run
+  of `a`s), or long work between two backtracks (a lookahead that scans ahead at every position, a long
+  backreference). A search that finishes gives the answer it gives without limits, and an ordinary one reads no
+  clock. Without a time limit, searches run unchecked. A compile is checked before it starts and while its
+  pattern is parsed: the parser reads the pattern through an iterator that ends once the limits are spent.
+  `regress` refuses a pattern whose classes hold too much (65,536 intervals and code points of strings in all),
+  which is what a compile's memory goes by. What follows the parse can't be stopped, so a run with a time limit
+  refuses a pattern longer than `Limits::max_regex_pattern_length` before it reads it.
 - **Memory:** an incremental, non-moving mark-sweep collector (`collector.rs`) frees what a run can no longer reach,
   at safe points only (`bench/GC.md`). `Limits::max_heap_bytes` caps what a run can reach, in the size model of
   `heap.rs`.

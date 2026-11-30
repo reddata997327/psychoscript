@@ -47,7 +47,14 @@ oxc_semantic = "0.159"
 oxc_span = "0.159"
 oxc_str = "0.159"
 oxc_syntax = "0.159"
-regress = { version = "0.12.0", default-features = false, features = ["std", "utf16"] }
+# TEMPORARY. Pinned to the `step-budget` fork (ridiculousfish/regress at b1f6521 plus five commits not upstream):
+# the budget counts the work between backtracks too, a search can ask a checkpoint whether to go on
+# (`find_from_checked` and its UTF-16 and UCS-2 forms), the tree of an alternation is balanced (ten thousand
+# alternatives overflowed the stack), what a pattern's classes hold is bounded (a pattern of 130 KB took 5 GiB to
+# compile), and a class is folded for case by intervals (b1f6521 compiles `[\S\W]` under `iv` nine times slower
+# than 0.12.0 did). Psychoscript cannot publish to crates.io on a git dependency until it vendors these commits or
+# upstream merges and releases them.
+regress = { git = "https://github.com/simonklee/regress", rev = "85b62c8ac9cb727876fbe583c1c60c8deef4d3f1", default-features = false, features = ["std", "utf16"] }
 rustc-hash = "2"
 # `float_roundtrip`: a saved state's numbers read back from `to_bytes` exactly, not to the nearest few ulps.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

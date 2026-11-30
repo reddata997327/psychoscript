@@ -3,7 +3,7 @@
 //! it. `regress` compiles the pattern afterwards; it accepts a few patterns JavaScriptCore rejects (such as `\b*`)
 //! and words its errors differently, so the reference's error and wording come from here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -116,6 +116,7 @@ pub fn check(pattern: &[u16], mode: Mode, unicode: &dyn Unicode) -> Option<Code>
         parens: Vec::new(),
         names: Names::new(),
         forward_names: HashSet::new(),
+        properties: HashMap::new(),
     };
     p.tokens();
     if p.error.is_none() {
@@ -217,6 +218,9 @@ struct Parser<'a> {
     parens: Vec<Paren>,
     names: Names,
     forward_names: HashSet<Vec<u32>>,
+    /// What `unicode` said of each property expression the pattern has, asked once: the answer can be a compile of
+    /// the property (0.8 ms for `RGI_Emoji`), and a pattern can name one at every thirteenth unit.
+    properties: HashMap<String, Option<bool>>,
 }
 
 /// What an escape adds to the construct it is in.
@@ -928,7 +932,14 @@ impl Parser<'_> {
                 if errors {
                     break;
                 }
-                let found = self.unicode.property(&text, self.mode);
+                let found = match self.properties.get(&text) {
+                    Some(found) => *found,
+                    None => {
+                        let found = self.unicode.property(&text, self.mode);
+                        self.properties.insert(text, found);
+                        found
+                    }
+                };
                 if found.is_none() {
                     self.set(Code::InvalidUnicodePropertyExpression);
                 }
