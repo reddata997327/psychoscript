@@ -143,6 +143,18 @@ impl Vm {
         self.pop();
     }
 
+    /// The run stopped to wait for the host: measures once if it hasn't measured yet, so a long-lived idle run
+    /// reports its reachable bytes through [`Run::heap_bytes`](crate::Run::heap_bytes) without paying on later waits.
+    pub(crate) fn heap_wait(&mut self) {
+        if self.heap_meter.is_some()
+            && self.fatal.is_none()
+            && self.outcome.is_none()
+            && self.host.run.heap_bytes().is_none()
+        {
+            self.heap_measure();
+        }
+    }
+
     /// The run ended: what it leaves reachable, its value among it, is measured once more.
     pub(crate) fn heap_final(&mut self) {
         if self.fatal.is_none() && self.heap_meter.is_some() {
@@ -153,6 +165,7 @@ impl Vm {
     /// Measures the heap; over the limit, the run stops at its next check, which no handler sees.
     fn heap_measure(&mut self) {
         let bytes = measure(self);
+        self.host.run.set_heap_bytes(bytes);
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
