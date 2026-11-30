@@ -58,6 +58,7 @@ import {
   PutKind,
   UnaryOp,
 } from "../opcodes.js"
+import type { LinkedModule } from "./link.js"
 import {
   analyzeScopes,
   type Decl,
@@ -153,7 +154,7 @@ type ControlEntry =
 const idx = (node: AstNode | undefined | null): number => (node ? (nodeId(node)?.index ?? -1) : -1)
 
 /** Bump when the compiler emits different bytecode for the same source; it is part of the snapshot build id. */
-export const COMPILER_VERSION = 6
+export const COMPILER_VERSION = 7
 
 // Each program source's bytecode, kept as long as the source is: compiling a source again (a restore checks its
 // bytecode) gives the same codes. Which sources are kept is `compileProgram`'s cache's choice, not this one's.
@@ -186,18 +187,29 @@ export const compileSource = (source: Source, options?: CompileOptions): Readonl
   return codes
 }
 
+/** Compiles one linked module into an immutable `Code[]` array (`0` = module body, followed by nested functions). */
+export const compileModule = (linked: LinkedModule): ReadonlyArray<Code> => {
+  const source = linked.source
+  const analysis = analyzeScopes(source, false, linked)
+  const tempRef = { id: source.id, hash: "" }
+  const preliminary = analysis.functions.map((fnInfo) => compileFunction(source, tempRef, analysis, fnInfo, false, linked))
+  const finalRef = { id: source.id, hash: hashOf(preliminary) }
+  return preliminary.map((code) => new Code({ ...code, source: finalRef }))
+}
+
 const compileFunction = (
   source: Source,
   sourceRef: Code["source"],
   analysis: ScopeAnalysis,
   fnInfo: FunctionInfo,
   forceExtra: boolean,
+  linked?: LinkedModule,
 ): Code => {
   try {
-    return compileFunctionBody(source, sourceRef, analysis, fnInfo, forceExtra, false)
+    return compileFunctionBody(source, sourceRef, analysis, fnInfo, forceExtra, false, linked)
   } catch (err) {
     if (err instanceof CodeSizeOverflow) {
-      return compileFunctionBody(source, sourceRef, analysis, fnInfo, forceExtra, true)
+      return compileFunctionBody(source, sourceRef, analysis, fnInfo, forceExtra, true, linked)
     }
     throw err
   }
@@ -210,6 +222,7 @@ const compileFunctionBody = (
   fnInfo: FunctionInfo,
   forceExtra: boolean,
   wideJumps: boolean,
+  linked?: LinkedModule,
 ): Code => {
   const isProgram = fnInfo.index === 0
   const internal = (fnInfo.flags & CodeFlags.INTERNAL) !== 0
@@ -350,9 +363,29 @@ const compileFunctionBody = (
     }
   }
 
+  const emitLoadModule = (targetIdx: number): void => {
+    builder.emit(Op.GET_LOCAL, 0, 0, -1, 1)
+    builder.emitNumber(targetIdx, -1)
+    builder.emit(Op.GET_ELEM, 0, 0, -1, -1)
+  }
+
   const emitImports = (stmts: ReadonlyArray<Statement | ModuleDeclaration>): void => {
     for (const stmt of stmts) {
       if (stmt.type !== "ImportDeclaration") continue
+      const target = linked?.importTargets.get(stmt)
+      if (target?.kind === "source") {
+        for (const spec of stmt.specifiers) {
+          emitLoadModule(target.index)
+          if (spec.type === "ImportDefaultSpecifier") {
+            builder.emit(Op.GET_PROP, 0, builder.constant("default"), idx(spec), 0)
+          } else if (spec.type === "ImportSpecifier") {
+            const imported = spec.imported.type === "Identifier" ? spec.imported.name : String(spec.imported.value)
+            builder.emit(Op.GET_PROP, 0, builder.constant(imported), idx(spec), 0)
+          }
+          emitStoreDecl(fnInfo.bodyScope.decls.get(spec.local.name)!, true, spec)
+        }
+        continue
+      }
       const specifier = String(stmt.source.value)
       if (stmt.specifiers.length === 0) {
         builder.emit(Op.IMPORT, ImportKind.SIDE_EFFECT, builder.constant({ specifier }), idx(stmt), 0)
@@ -1689,6 +1722,25 @@ const compileFunctionBody = (
       const message = "An import declaration may only appear at the top level of the program."
       emitThrowError({ type: "SyntaxError", message }, stmt)
     },
+    ExportNamedDeclaration: (stmt) => {
+      if (stmt.declaration) compileStatement(stmt.declaration)
+    },
+    ExportDefaultDeclaration: (stmt) => {
+      const decl = stmt.declaration
+      if (decl.type === "FunctionDeclaration") return
+      if (decl.type === "ClassDeclaration") {
+        compileClass(decl, decl.id ? undefined : "default")
+        if (builder.depth < 0) return
+        const target = decl.id
+          ? analysis.scopeOfNode.get(decl)!.parent!.decls.get(decl.id.name)!
+          : fnInfo.bodyScope.decls.get("%default")!
+        emitStoreDecl(target, true, stmt)
+        return
+      }
+      compileNamedExpression(decl, "default")
+      emitStoreDecl(fnInfo.bodyScope.decls.get("%default")!, true, stmt)
+    },
+    ExportAllDeclaration: () => {},
     ExpressionStatement: (stmt) => compileEffect(stmt.expression),
     VariableDeclaration: compileVariableDeclaration,
     BlockStatement: compileBlockStatement,
@@ -1767,7 +1819,7 @@ const compileFunctionBody = (
     const prog = fnInfo.node as Program
     emitImplicit(fnInfo.thisDecl, 3)
     for (const decl of fnInfo.bodyScope.decls.values()) {
-      if (decl.kind !== "this" && decl.captured) builder.emit(Op.NEW_CELL, 0, decl.slot)
+      if (decl.kind !== "this" && decl.kind !== "param" && decl.captured) builder.emit(Op.NEW_CELL, 0, decl.slot)
     }
     emitImports(prog.body)
     for (const decl of fnInfo.bodyScope.decls.values()) {
@@ -1776,14 +1828,39 @@ const compileFunctionBody = (
       emitStoreDecl(decl, true)
     }
     emitHoistedFunctions(fnInfo.bodyScope)
-    const last = prog.body.at(-1)
+    const allowTrailingExpr = !linked || linked.isEntry
+    const last = allowTrailingExpr ? prog.body.at(-1) : undefined
     for (const s of prog.body) if (s !== last || s.type !== "ExpressionStatement") compileStatement(s)
-    if (last?.type === "ExpressionStatement") {
+    if (linked && !linked.isEntry) {
+      if (builder.depth >= 0 && linked.exports.size > 0) {
+        emitLoadModule(linked.index)
+        for (const [exportName, origin] of linked.exports) {
+          if (origin.kind === "local") {
+            emitLoadDecl(fnInfo.bodyScope.decls.get(origin.localName)!)
+          } else if (origin.kind === "reexport") {
+            emitLoadModule(origin.targetIndex)
+            builder.emit(Op.GET_PROP, 0, builder.constant(origin.targetName), -1, 0)
+          } else {
+            builder.emit(
+              Op.IMPORT,
+              ImportKind.NAMED,
+              builder.constant({ specifier: origin.specifier, imported: origin.targetName }),
+              idx(origin.node),
+              1,
+            )
+          }
+          builder.emit(Op.DEFINE_FIELD, 0, builder.constant(exportName), -1, -1)
+        }
+        builder.emit(Op.POP, 0, 0, -1, -1)
+      }
+      builder.emit(Op.PUSH_UNDEF, 0, 0, idx(prog), 1)
+      builder.emit(Op.RETURN, 0, 0, idx(prog), -1)
+    } else if (last?.type === "ExpressionStatement") {
       compileExpression(last.expression)
-      builder.emit(Op.END_PROGRAM, 0, 0, idx(last), -1)
+      builder.emit(linked ? Op.RETURN : Op.END_PROGRAM, 0, 0, idx(last), -1)
     } else {
       builder.emit(Op.PUSH_UNDEF, 0, 0, idx(prog), 1)
-      builder.emit(Op.END_PROGRAM, 0, 0, idx(prog), -1)
+      builder.emit(linked ? Op.RETURN : Op.END_PROGRAM, 0, 0, idx(prog), -1)
     }
   } else {
     emitImplicit(fnInfo.selfScope?.decls.values().next().value, 2)

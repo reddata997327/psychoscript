@@ -111,6 +111,8 @@ impl fmt::Display for DiagnosticKind {
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
     pub message: crate::HostString,
+    /// The module name for a linked-module diagnostic, or `None` for a single-source program.
+    pub module: Option<String>,
     /// 1-based line and column in the program source, when known.
     pub location: Option<(u32, u32)>,
     /// What the model could do about it, as a host failure gives them.

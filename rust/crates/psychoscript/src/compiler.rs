@@ -18,9 +18,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::DiagnosticKind;
 use crate::bytecode::{
     Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op,
-    Program, TemplateSite,
+    Program, SourceMeta, TemplateSite,
 };
 use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
+use crate::link::{ExportOrigin, LinkedModuleInfo};
 use crate::strings::{Atom, Strings};
 use crate::value::{Value, num_to_string};
 use crate::vm::{REQ_NEXT, REQ_RETURN, REQ_THROW};
@@ -36,7 +37,7 @@ type R<T> = Result<T, CompileError>;
 /// Deepest syntactic nesting a program may have; it bounds the recursion of analysis and compilation.
 const MAX_NESTING: u32 = 2_000;
 /// Largest program accepted, which bounds the parser's own recursion.
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 pub fn compile(source: &str, typescript: bool, atoms: &mut Strings) -> R<Program> {
     compile_as(source, typescript, atoms, false)
@@ -202,6 +203,37 @@ fn compile_in(
             offset: Some(export.span().start),
         });
     }
+    check_ast(program, typescript)?;
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .with_build_nodes(true)
+        .build(program);
+    if let Some(d) = semantic.diagnostics.errors().next() {
+        return Err(parse_error(source, program, d));
+    }
+    let scoping = semantic.semantic.scoping();
+    let mut c = Compiler::new(scoping, semantic.semantic.nodes(), atoms);
+    c.await_alias = await_alias;
+    c.internal = internal;
+    c.typescript = typescript;
+    c.source = program.source_text;
+    c.find_unbound(program);
+    c.find_field_values(program);
+    c.compute_captured();
+    c.compile_program(program)?;
+    Ok(Program {
+        protos: c.protos.into_iter().map(Arc::new).collect(),
+        consts: c.consts,
+        bigints: c.bigints,
+        globals: c.globals,
+        templates: c.templates,
+        names_constructor: c.names_constructor,
+        module_count: 0,
+        sources: Vec::new(),
+    })
+}
+
+fn check_ast(program: &oxc_ast::ast::Program<'_>, typescript: bool) -> R<()> {
     if !typescript {
         // Acorn does not read decorators in JS mode: the first `@` is an unexpected character.
         struct Decorators(Option<u32>);
@@ -234,36 +266,201 @@ fn compile_in(
             offset: Some(offset),
         });
     }
-    let semantic = SemanticBuilder::new()
-        .with_check_syntax_error(true)
-        .with_build_nodes(true)
-        .build(program);
-    if let Some(d) = semantic.diagnostics.errors().next() {
-        return Err(parse_error(source, program, d));
+    Ok(())
+}
+
+pub(crate) fn semantic_error(
+    source: &str,
+    program: &oxc_ast::ast::Program<'_>,
+    d: &oxc_diagnostics::OxcDiagnostic,
+) -> CompileError {
+    parse_error(source, program, d)
+}
+
+/// Parses one ES module source for linking (allows top-level `return` only in the entry module).
+pub(crate) fn parse_module<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+    is_entry: bool,
+    typescript: bool,
+) -> R<oxc_ast::ast::Program<'a>> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {MAX_SOURCE_BYTES} bytes."),
+            offset: None,
+        });
     }
-    let scoping = semantic.semantic.scoping();
-    let mut c = Compiler::new(scoping, semantic.semantic.nodes(), atoms);
-    c.await_alias = await_alias;
-    c.internal = internal;
-    c.typescript = typescript;
+    let st = if typescript {
+        SourceType::ts().with_module(true)
+    } else {
+        SourceType::mjs()
+    };
+    let parsed = parse_with(allocator, source, st, is_entry);
+    if let Some(d) = parsed.diagnostics.errors().next() {
+        return Err(parse_error(source, &parsed.program, d));
+    }
+    if parsed.fatal_error {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: parse_message("Unexpected token"),
+            offset: None,
+        });
+    }
+    let program = parsed.program;
+    if typescript {
+        check_unsupported_ts(&program)?;
+    }
+    check_ast(&program, typescript)?;
+    Ok(program)
+}
+
+/// Shared bytecode tables across every module of one linked-module program.
+pub(crate) struct SharedCompile<'s> {
+    atoms: &'s mut Strings,
+    protos: Vec<FuncProto>,
+    consts: Vec<Value>,
+    str_consts: FxHashMap<String, u32>,
+    num_consts: FxHashMap<u64, u32>,
+    big_consts: FxHashMap<String, u32>,
+    bigints: Vec<(u32, num_bigint::BigInt)>,
+    globals: Vec<Atom>,
+    global_of: FxHashMap<Atom, u32>,
+    templates: Vec<TemplateSite>,
+    names_constructor: bool,
+}
+
+impl<'s> SharedCompile<'s> {
+    pub(crate) fn new(atoms: &'s mut Strings) -> Self {
+        let placeholder = Self::runner_proto(atoms.intern(""), Vec::new());
+        Self {
+            atoms,
+            protos: vec![placeholder],
+            consts: Vec::new(),
+            str_consts: FxHashMap::default(),
+            num_consts: FxHashMap::default(),
+            big_consts: FxHashMap::default(),
+            bigints: Vec::new(),
+            globals: Vec::new(),
+            global_of: FxHashMap::default(),
+            templates: Vec::new(),
+            names_constructor: false,
+        }
+    }
+
+    fn runner_proto(name: Atom, code: Vec<Op>) -> FuncProto {
+        let pos = vec![0; code.len()];
+        FuncProto {
+            name,
+            code,
+            pos,
+            nparams: 1,
+            length: 1,
+            nlocals: 1,
+            captures: Vec::new(),
+            is_async: true,
+            is_generator: false,
+            is_arrow: false,
+            is_program: true,
+            is_module: false,
+            source: 0,
+            is_host: false,
+            is_internal: true,
+            class: 0,
+            home: false,
+            needs_extra: false,
+            callees: Vec::new(),
+            sites: Vec::new(),
+            text: None,
+        }
+    }
+
+    pub(crate) fn finish_linked(mut self, mod_protos: &[u32], sources: Vec<SourceMeta>) -> Program {
+        let mut code = Vec::new();
+        let last = mod_protos.len().saturating_sub(1);
+        for (i, &proto_idx) in mod_protos.iter().enumerate() {
+            code.push(Op::Closure(proto_idx));
+            code.push(Op::Undef);
+            code.push(Op::GetLocal(0));
+            code.push(Op::Call(1));
+            code.push(Op::Await);
+            if i < last {
+                code.push(Op::Pop);
+                code.push(Op::GetLocal(0));
+                code.push(Op::Int(i as i32));
+                code.push(Op::GetElem);
+                code.push(Op::SealModule);
+            } else {
+                code.push(Op::Return);
+            }
+        }
+        self.protos[0] = Self::runner_proto(self.atoms.intern(""), code);
+        Program {
+            protos: self.protos.into_iter().map(Arc::new).collect(),
+            consts: self.consts,
+            bigints: self.bigints,
+            globals: self.globals,
+            templates: self.templates,
+            names_constructor: self.names_constructor,
+            module_count: mod_protos.len() as u32,
+            sources,
+        }
+    }
+}
+
+/// Compiles one linked module into `shared`, returning the `FuncProto` index of the module's top-level body.
+pub(crate) fn compile_linked_module<'a>(
+    shared: &mut SharedCompile<'_>,
+    program: &'a oxc_ast::ast::Program<'a>,
+    scoping: &'a Scoping,
+    nodes: &'a AstNodes<'a>,
+    mod_info: &LinkedModuleInfo<'a>,
+) -> R<u32> {
+    let mut c = Compiler::new(scoping, nodes, shared.atoms);
+    c.protos = std::mem::take(&mut shared.protos);
+    c.consts = std::mem::take(&mut shared.consts);
+    c.str_consts = std::mem::take(&mut shared.str_consts);
+    c.num_consts = std::mem::take(&mut shared.num_consts);
+    c.big_consts = std::mem::take(&mut shared.big_consts);
+    c.bigints = std::mem::take(&mut shared.bigints);
+    c.globals = std::mem::take(&mut shared.globals);
+    c.global_of = std::mem::take(&mut shared.global_of);
+    c.templates = std::mem::take(&mut shared.templates);
+    c.names_constructor = shared.names_constructor;
     c.source = program.source_text;
+    c.typescript = mod_info.typescript;
+    c.source_id = mod_info.index as u32;
+    c.is_host = mod_info.host;
+    c.linked = true;
     c.find_unbound(program);
     c.find_field_values(program);
     c.compute_captured();
-    c.compile_program(program)?;
-    Ok(Program {
-        protos: c.protos.into_iter().map(Arc::new).collect(),
-        consts: c.consts,
-        bigints: c.bigints,
-        globals: c.globals,
-        templates: c.templates,
-        names_constructor: c.names_constructor,
-    })
+    let res = c.compile_linked_body(program, mod_info);
+    shared.protos = c.protos;
+    shared.consts = c.consts;
+    shared.str_consts = c.str_consts;
+    shared.num_consts = c.num_consts;
+    shared.big_consts = c.big_consts;
+    shared.bigints = c.bigints;
+    shared.globals = c.globals;
+    shared.global_of = c.global_of;
+    shared.templates = c.templates;
+    shared.names_constructor = c.names_constructor;
+    res
 }
 
 fn parse<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -> ParserReturn<'a> {
+    parse_with(allocator, text, source_type, true)
+}
+
+fn parse_with<'a>(
+    allocator: &'a Allocator,
+    text: &'a str,
+    source_type: SourceType,
+    allow_return: bool,
+) -> ParserReturn<'a> {
     let options = ParseOptions {
-        allow_return_outside_function: true,
+        allow_return_outside_function: allow_return,
         preserve_parens: false,
         ..ParseOptions::default()
     };
@@ -1313,6 +1510,14 @@ struct Compiler<'a, 's> {
     last_home: bool,
     /// Compiling a prelude built-in (see `compile_internal`).
     internal: bool,
+    /// Index into `Vm::sources` (`0` for single-source programs).
+    source_id: u32,
+    /// Compiling a host-marked module source.
+    is_host: bool,
+    /// Compiling inside a linked-module program (enables `export` statements).
+    linked: bool,
+    /// Local slot holding an anonymous `export default` value.
+    default_slot: Option<u32>,
     /// Compiling a TypeScript source with type-only syntax erased.
     typescript: bool,
     /// The text the program was parsed from, which spans index.
@@ -1360,6 +1565,10 @@ impl<'a, 's> Compiler<'a, 's> {
             pseudo: 0,
             last_home: false,
             internal: false,
+            source_id: 0,
+            is_host: false,
+            linked: false,
+            default_slot: None,
             typescript: false,
             source: "",
         }
@@ -1683,7 +1892,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 depth: self.depth(),
                 store,
                 tdz,
-                is_const: flags.contains(SymbolFlags::ConstVariable),
+                is_const: flags.intersects(SymbolFlags::ConstVariable | SymbolFlags::Import),
                 decl_end,
                 switch_scoped,
                 name,
@@ -1748,65 +1957,7 @@ impl<'a, 's> Compiler<'a, 's> {
             if d.import_kind.is_type() || d.phase.is_some() {
                 return Err(unsupported("This form of `import`", d.span));
             }
-            let source = js_str(&d.source.value);
-            let source = source.as_str();
-            let Some(specifiers) = &d.specifiers else {
-                self.import_call(
-                    d.span.start,
-                    |c| {
-                        c.push_str(source);
-                        Ok(())
-                    },
-                    3,
-                    None,
-                )?;
-                self.emit(Op::Pop);
-                continue;
-            };
-            if specifiers.is_empty() {
-                self.import_call(
-                    d.span.start,
-                    |c| {
-                        c.push_str(source);
-                        Ok(())
-                    },
-                    3,
-                    None,
-                )?;
-                self.emit(Op::Pop);
-                continue;
-            }
-            for spec in specifiers {
-                let (kind, name, local, pos) = match spec {
-                    ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
-                        (0, None, &x.local, x.span.start)
-                    }
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => {
-                        (1, None, &x.local, x.span.start)
-                    }
-                    ImportDeclarationSpecifier::ImportSpecifier(x) => {
-                        if self.typescript && x.import_kind.is_type() {
-                            continue;
-                        }
-                        (2, Some(x.imported.name().as_str()), &x.local, x.span.start)
-                    }
-                };
-                self.import_call(
-                    pos,
-                    |c| {
-                        c.push_str(source);
-                        Ok(())
-                    },
-                    kind,
-                    name,
-                )?;
-                match local.symbol_id.get() {
-                    Some(s) => self.store_symbol(s, BindMode::Init, pos)?,
-                    None => {
-                        self.emit(Op::Pop);
-                    }
-                }
-            }
+            self.emit_host_import(d)?;
         }
         Ok(())
     }
@@ -1838,21 +1989,64 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn hoist_functions(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
         for st in stmts {
-            if let Statement::FunctionDeclaration(f) = st {
-                if self.typescript && (f.declare || f.body.is_none()) {
-                    continue;
-                }
-                self.closure_for_function(f, None)?;
-                let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
-                match id {
-                    Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
-                    None => {
-                        self.emit(Op::Pop);
+            match st {
+                Statement::FunctionDeclaration(f) => {
+                    if self.typescript && (f.declare || f.body.is_none()) {
+                        continue;
+                    }
+                    self.closure_for_function(f, None)?;
+                    let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
+                    match id {
+                        Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
+                        None => {
+                            self.emit(Op::Pop);
+                        }
                     }
                 }
+                Statement::ExportDeclaration(e) => {
+                    if let Declaration::FunctionDeclaration(f) = &e.declaration {
+                        if self.typescript && (f.declare || f.body.is_none()) {
+                            continue;
+                        }
+                        self.closure_for_function(f, None)?;
+                        let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
+                        match id {
+                            Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
+                            None => {
+                                self.emit(Op::Pop);
+                            }
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(e) => {
+                    if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
+                        if self.typescript && (f.declare || f.body.is_none()) {
+                            continue;
+                        }
+                        self.closure_for_function(f, Some("default"))?;
+                        match f.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                            Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
+                            None => match self.default_slot {
+                                Some(slot) => {
+                                    self.emit(Op::SetLocal(slot));
+                                }
+                                None => {
+                                    self.emit(Op::Pop);
+                                }
+                            },
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
+    }
+
+    fn emit_load_module(&mut self, target_idx: usize) {
+        self.emit(Op::GetLocal(0));
+        self.emit(Op::Int(target_idx as i32));
+        self.emit(Op::GetElem);
     }
 
     fn needs_check(&self, info: &SymInfo, ref_pos: u32) -> bool {
@@ -2048,7 +2242,11 @@ impl<'a, 's> Compiler<'a, 's> {
             }
             name => {
                 let g = self.global_slot(name);
-                self.emit(Op::GetGlobal(g));
+                if self.is_host {
+                    self.emit(Op::GetHostGlobal(g));
+                } else {
+                    self.emit(Op::GetGlobal(g));
+                }
             }
         }
         Ok(())
@@ -2115,10 +2313,7 @@ impl<'a, 's> Compiler<'a, 's> {
             None => {
                 let a = self.atom(id.name.as_str());
                 self.emit(Op::Pop);
-                if self.global_of.contains_key(&a)
-                    || is_builtin_global(id.name.as_str())
-                    || id.name == "undefined"
-                {
+                if is_builtin_global(id.name.as_str()) || id.name == "undefined" {
                     self.emit(Op::ThrowConst(a));
                 } else {
                     self.emit(Op::ThrowRef(a));
@@ -2194,6 +2389,10 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_generator: false,
                 is_arrow: false,
                 is_program: true,
+                is_module: false,
+                source: self.source_id,
+                is_host: self.is_host,
+                is_internal: false,
                 class: 0,
                 home: false,
                 needs_extra: false,
@@ -2210,6 +2409,291 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Compiles one linked module's top-level body (param 0 = `%modules` array) and appends it to `self.protos`.
+    fn compile_linked_body(
+        &mut self,
+        program: &'a oxc_ast::ast::Program<'a>,
+        mod_info: &LinkedModuleInfo<'a>,
+    ) -> R<u32> {
+        self.fns.push(FnState::new(false));
+        self.f().is_async = true;
+        // Local 0 is the `%modules` array passed by the linked-module runner.
+        let modules_slot = self.new_local();
+        debug_assert_eq!(modules_slot, 0);
+
+        if mod_info
+            .exports
+            .iter()
+            .any(|(_, origin)| matches!(origin, ExportOrigin::Local("%default")))
+        {
+            self.default_slot = Some(self.new_local());
+        }
+
+        let syms = match program.scope_id.get() {
+            Some(scope) => self.declare_scope(scope),
+            None => Vec::new(),
+        };
+        self.init_scope(&syms);
+        self.linked_imports(&program.body, mod_info)?;
+        self.hoist_functions(&program.body)?;
+
+        let last_runtime = if !mod_info.is_entry {
+            None
+        } else if self.typescript {
+            program.body.iter().rposition(|st| !is_erased_stmt(st))
+        } else {
+            program.body.len().checked_sub(1)
+        };
+        for (i, st) in program.body.iter().enumerate() {
+            if Some(i) == last_runtime
+                && let Statement::ExpressionStatement(e) = st
+            {
+                self.pos = e.span.start;
+                self.expr(&e.expression)?;
+                self.emit(Op::Return);
+                break;
+            }
+            self.stmt(st)?;
+        }
+
+        if !mod_info.is_entry {
+            self.emit_linked_exports(program, mod_info)?;
+        }
+        self.emit(Op::Undef);
+        self.emit(Op::Return);
+
+        let f = self.fns.pop().expect("module state");
+        let name = self.atom(mod_info.name);
+        let idx = self.protos.len() as u32;
+        self.protos.push(FuncProto {
+            name,
+            code: f.code,
+            pos: f.pos,
+            nparams: 1,
+            length: 1,
+            nlocals: f.nlocals,
+            captures: Vec::new(),
+            is_async: true,
+            is_generator: false,
+            is_arrow: false,
+            is_program: false,
+            is_module: true,
+            source: self.source_id,
+            is_host: self.is_host,
+            is_internal: false,
+            class: 0,
+            home: false,
+            needs_extra: false,
+            callees: f.callees,
+            sites: f.sites,
+            text: None,
+        });
+        Ok(idx)
+    }
+
+    fn linked_imports(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        mod_info: &LinkedModuleInfo<'a>,
+    ) -> R<()> {
+        for st in stmts {
+            if self.typescript && is_erased_stmt(st) {
+                continue;
+            }
+            let Statement::ImportDeclaration(d) = st else {
+                continue;
+            };
+            if d.import_kind.is_type() || d.phase.is_some() {
+                return Err(unsupported("This form of `import`", d.span));
+            }
+            if let Some(&target_idx) = mod_info.source_imports.get(&d.span.start) {
+                let Some(specifiers) = &d.specifiers else {
+                    continue;
+                };
+                for spec in specifiers {
+                    let (export_name, local, pos) = match spec {
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
+                            (Some("default"), &x.local, x.span.start)
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => {
+                            (None, &x.local, x.span.start)
+                        }
+                        ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                            if self.typescript && x.import_kind.is_type() {
+                                continue;
+                            }
+                            (Some(x.imported.name().as_str()), &x.local, x.span.start)
+                        }
+                    };
+                    let Some(sym) = local.symbol_id.get() else {
+                        continue;
+                    };
+                    self.pos = pos;
+                    self.emit_load_module(target_idx);
+                    if let Some(name) = export_name {
+                        let atom = self.atom(name);
+                        self.emit(Op::GetProp(atom));
+                    }
+                    self.store_symbol(sym, BindMode::Init, pos)?;
+                }
+                continue;
+            }
+            self.emit_host_import(d)?;
+        }
+        Ok(())
+    }
+
+    fn emit_host_import(&mut self, d: &'a ImportDeclaration<'a>) -> R<()> {
+        let source = js_str(&d.source.value);
+        let source = source.as_str();
+        let Some(specifiers) = &d.specifiers else {
+            self.import_call(
+                d.span.start,
+                |c| {
+                    c.push_str(source);
+                    Ok(())
+                },
+                3,
+                None,
+            )?;
+            self.emit(Op::Pop);
+            return Ok(());
+        };
+        if specifiers.is_empty() {
+            self.import_call(
+                d.span.start,
+                |c| {
+                    c.push_str(source);
+                    Ok(())
+                },
+                3,
+                None,
+            )?;
+            self.emit(Op::Pop);
+        }
+        for spec in specifiers {
+            let (kind, name, local, pos) = match spec {
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
+                    (0, None, &x.local, x.span.start)
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => {
+                    (1, None, &x.local, x.span.start)
+                }
+                ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                    if self.typescript && x.import_kind.is_type() {
+                        continue;
+                    }
+                    (2, Some(x.imported.name().as_str()), &x.local, x.span.start)
+                }
+            };
+            self.import_call(
+                pos,
+                |c| {
+                    c.push_str(source);
+                    Ok(())
+                },
+                kind,
+                name,
+            )?;
+            match local.symbol_id.get() {
+                Some(s) => self.store_symbol(s, BindMode::Init, pos)?,
+                None => {
+                    self.emit(Op::Pop);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn export_default(&mut self, d: &'a ExportDefaultDeclaration<'a>) -> R<()> {
+        self.pos = d.span.start;
+        match &d.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(_) => Ok(()),
+            ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                let name = c.id.is_none().then_some("default");
+                self.compile_class(c, name)?;
+                match c.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                    Some(s) => self.store_symbol(s, BindMode::Init, c.span.start),
+                    None => {
+                        match self.default_slot {
+                            Some(slot) => self.emit(Op::SetLocal(slot)),
+                            None => self.emit(Op::Pop),
+                        };
+                        Ok(())
+                    }
+                }
+            }
+            other => {
+                let Some(expr) = other.as_expression() else {
+                    return Err(unsupported("TypeScript syntax", d.span));
+                };
+                self.expr_named(expr, Some("default"))?;
+                match self.default_slot {
+                    Some(slot) => self.emit(Op::SetLocal(slot)),
+                    None => self.emit(Op::Pop),
+                };
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_linked_exports(
+        &mut self,
+        program: &'a oxc_ast::ast::Program<'a>,
+        mod_info: &LinkedModuleInfo<'a>,
+    ) -> R<()> {
+        if mod_info.exports.is_empty() {
+            return Ok(());
+        }
+        let bindings = program
+            .scope_id
+            .get()
+            .map(|scope| self.scoping.get_bindings(scope));
+
+        self.emit_load_module(mod_info.index);
+        for &(export_name, ref origin) in &mod_info.exports {
+            let export_atom = self.atom(export_name);
+            match origin {
+                ExportOrigin::Local("%default") => {
+                    self.emit(Op::GetLocal(self.default_slot.unwrap_or(0)));
+                }
+                ExportOrigin::Local(local_name) => {
+                    if let Some(&sym) = bindings.and_then(|b| b.get(*local_name)) {
+                        self.load_symbol(sym, u32::MAX)?;
+                    } else {
+                        self.emit(Op::Undef);
+                    }
+                }
+                ExportOrigin::Reexport {
+                    target_index,
+                    target_name,
+                } => {
+                    let target_atom = self.atom(target_name);
+                    self.emit_load_module(*target_index);
+                    self.emit(Op::GetProp(target_atom));
+                }
+                ExportOrigin::HostReexport {
+                    specifier,
+                    target_name,
+                    offset,
+                } => {
+                    self.import_call(
+                        *offset,
+                        |c| {
+                            c.push_str(specifier);
+                            Ok(())
+                        },
+                        2,
+                        Some(target_name),
+                    )?;
+                }
+            }
+            self.emit(Op::DefineField(export_atom));
+        }
+        self.emit(Op::Pop);
         Ok(())
     }
 
@@ -2446,6 +2930,10 @@ impl<'a, 's> Compiler<'a, 's> {
             is_generator: spec.is_generator,
             is_arrow: spec.is_arrow,
             is_program: false,
+            is_module: false,
+            source: self.source_id,
+            is_host: self.is_host,
+            is_internal: false,
             class: spec.class,
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
@@ -2549,17 +3037,45 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Ok(())
             }
-            // Only reached below the top level: `compile` refuses an export at the top.
-            Statement::ExportAllDeclaration(d) => self.throw_syntax("ExportAllDeclaration", d.span),
+            Statement::ExportAllDeclaration(d) => {
+                if self.linked && self.depth() == 0 {
+                    Ok(())
+                } else {
+                    self.throw_syntax("ExportAllDeclaration", d.span)
+                }
+            }
             Statement::ExportDefaultDeclaration(d) => {
-                self.throw_syntax("ExportDefaultDeclaration", d.span)
+                if self.linked && self.depth() == 0 {
+                    self.export_default(d)
+                } else {
+                    self.throw_syntax("ExportDefaultDeclaration", d.span)
+                }
             }
             Statement::ExportNamedDeclaration(d) => {
-                self.throw_syntax("ExportNamedDeclaration", d.span)
+                if self.linked && self.depth() == 0 {
+                    Ok(())
+                } else {
+                    self.throw_syntax("ExportNamedDeclaration", d.span)
+                }
             }
-            Statement::ExportDeclaration(d) => self.throw_syntax("ExportNamedDeclaration", d.span),
+            Statement::ExportDeclaration(d) => {
+                if self.linked && self.depth() == 0 {
+                    match &d.declaration {
+                        Declaration::VariableDeclaration(v) => self.var_decl(v),
+                        Declaration::ClassDeclaration(c) => self.class_declaration(c),
+                        Declaration::FunctionDeclaration(_) => Ok(()),
+                        other => Err(unsupported("TypeScript syntax", other.span())),
+                    }
+                } else {
+                    self.throw_syntax("ExportNamedDeclaration", d.span)
+                }
+            }
             Statement::ExportFromDeclaration(d) => {
-                self.throw_syntax("ExportNamedDeclaration", d.span)
+                if self.linked && self.depth() == 0 {
+                    Ok(())
+                } else {
+                    self.throw_syntax("ExportNamedDeclaration", d.span)
+                }
             }
             other => Err(unsupported("TypeScript syntax", other.span())),
         }
@@ -4158,7 +4674,11 @@ impl<'a, 's> Compiler<'a, 's> {
                     && id.name.as_str() != "arguments"
                 {
                     let g = self.global_slot(id.name.as_str());
-                    self.emit(Op::TypeofGlobal(g));
+                    if self.is_host {
+                        self.emit(Op::TypeofHostGlobal(g));
+                    } else {
+                        self.emit(Op::TypeofGlobal(g));
+                    }
                     return Ok(());
                 }
                 self.expr(&u.argument)?;
@@ -5460,7 +5980,7 @@ fn is_erased_decl(d: &Declaration) -> bool {
 }
 
 /// Whether a statement is purely type-only (erased with no runtime effect in TypeScript mode).
-fn is_erased_stmt(st: &Statement) -> bool {
+pub(crate) fn is_erased_stmt(st: &Statement) -> bool {
     if let Some(d) = st.as_declaration() {
         return is_erased_decl(d);
     }

@@ -12,8 +12,17 @@ const STACK_LIMIT: usize = 10;
 
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
-    /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out.
+    /// `<anonymous>`), the program's own without one, each at the site it is at. Native and internal frames are left
+    /// out; host-marked module frames are omitted when at least one non-host frame is on the stack.
     pub(crate) fn stack_trace(&mut self) -> String {
+        let program = self.format_stack(true);
+        if !program.is_empty() {
+            return program;
+        }
+        self.format_stack(false)
+    }
+
+    fn format_stack(&mut self, skip_host: bool) -> String {
         let mut trace = String::new();
         let mut shown = 0;
         for i in (0..self.frames.len()).rev() {
@@ -21,13 +30,17 @@ impl Vm {
                 break;
             }
             let f = &self.frames[i];
-            if matches!(f.kind, FrameKind::Native(..)) {
+            if matches!(f.kind, FrameKind::Native(..)) || f.func.is_internal {
+                continue;
+            }
+            if skip_host && f.func.is_host {
                 continue;
             }
             let Some(offset) = f.func.pos.get(f.pc.saturating_sub(1)).copied() else {
                 continue;
             };
-            let name = if f.func.is_program {
+            let source = f.func.source;
+            let name = if f.func.is_program || f.func.is_module {
                 None
             } else {
                 let callee = self.stack.get(f.base.wrapping_sub(2)).map(|s| s.get());
@@ -47,18 +60,20 @@ impl Vm {
                     name
                 })
             };
-            trace.push_str(&self.stack_line(offset, name.as_deref()));
+            trace.push_str(&self.stack_line(source, offset, name.as_deref()));
             shown += 1;
         }
         trace
     }
 
-    /// One `stack` line for a site of the program: `at name (<program>:line:col)`, or `at <program>:line:col`.
-    pub(crate) fn stack_line(&self, offset: u32, name: Option<&str>) -> String {
-        let (line, column) = crate::run::line_col(&self.code, offset);
+    /// One `stack` line for a site of the program: `at name (<module>:line:col)`, or `at <module>:line:col`.
+    pub(crate) fn stack_line(&self, source: u32, offset: u32, name: Option<&str>) -> String {
+        let code = self.source_code(source);
+        let label = self.source_name(source).unwrap_or("<program>");
+        let (line, column) = crate::run::line_col(code, offset);
         match name {
-            Some(n) => format!("\n    at {n} (<program>:{line}:{column})"),
-            None => format!("\n    at <program>:{line}:{column}"),
+            Some(n) => format!("\n    at {n} ({label}:{line}:{column})"),
+            None => format!("\n    at {label}:{line}:{column}"),
         }
     }
 
@@ -96,17 +111,25 @@ impl Vm {
             return;
         }
         let f = &self.frames[fi];
-        let offset = match f.kind {
+        let site = match f.kind {
             FrameKind::Native(..) => None,
-            _ => f.func.pos.get(f.pc.saturating_sub(1)).copied(),
+            _ if f.func.is_internal => None,
+            _ => f
+                .func
+                .pos
+                .get(f.pc.saturating_sub(1))
+                .copied()
+                .map(|o| (f.func.source, o)),
         };
-        let line = offset.map(|o| self.stack_line(o, None)).unwrap_or_default();
+        let line = site
+            .map(|(src, o)| self.stack_line(src, o, None))
+            .unwrap_or_default();
         let text = self.string_val(line);
         self.heap[id as usize].props.items[i].set_value(text);
     }
 
-    /// Points the lines of a failure's `stack` not read yet at the site `offset` it failed at, once it has one.
-    pub(crate) fn locate_stack(&mut self, id: Id, offset: u32) {
+    /// Points the lines of a failure's `stack` not read yet at the site `(source, offset)` it failed at, once it has one.
+    pub(crate) fn locate_stack(&mut self, id: Id, source: u32, offset: u32) {
         let sk = self.names.stack;
         let Some(i) = self.heap[id as usize].props.find(sk) else {
             return;
@@ -117,7 +140,7 @@ impl Vm {
         {
             return;
         }
-        let line = self.stack_line(offset, None);
+        let line = self.stack_line(source, offset, None);
         let text = self.string_val(line);
         self.heap[id as usize].props.items[i].set_value(text);
     }

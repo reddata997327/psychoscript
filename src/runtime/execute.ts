@@ -2,8 +2,10 @@ import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
-import { normalizeError } from "./errors.js"
-import { hostGlobals } from "./extensions.js"
+import { isHostStackOverflow, normalizeError } from "./errors.js"
+import { buildHostGlobals } from "./extensions.js"
+import type { ModuleSpec } from "./modules.js"
+import type { ProgramCode } from "./options.js"
 import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
 import type { Value } from "./objects.js"
@@ -12,6 +14,8 @@ import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { fitsBigIntSize } from "./limits.js"
 import { Interruption } from "./signals.js"
 import { Source } from "./source.js"
+import { compileModule } from "../compiler/compile.js"
+import { linkProgram } from "../compiler/link.js"
 import { compileCodes, type Vm } from "../vm.js"
 import type { Code } from "../code.js"
 import type { CompileOptions, Translate } from "../runtime.js"
@@ -133,8 +137,10 @@ export type Setup<R> = {
   readonly adapt?: ((value: unknown, call: Call) => unknown) | undefined
   /** Each run's host globals (see `Host`): made when it starts, and again for a restored run. */
   readonly globals?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
-  /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
-  readonly modules?: Readonly<Record<string, string>> | undefined
+  /** Host-internal globals visible only to host-marked sources; made again for a restored run. */
+  readonly internalGlobals?: ((run: Run) => Readonly<Record<string, unknown>>) | undefined
+  /** Modules provided by the runtime: global aliases or source modules; see `Runtime.Options`. */
+  readonly modules?: Readonly<Record<string, ModuleSpec>> | undefined
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
   readonly programGlobals?: Globals<R> | undefined
   /**
@@ -159,43 +165,77 @@ export const finishExecution = async (outcome: Promise<Outcome>): Promise<Result
  * A program compiled once to run many times, in any runtime: its parse and its bytecode, which no run changes. A run
  * of it is the same as a run of its source, and so is a state saved from one.
  */
+export type CompiledModule = {
+  readonly source: Source
+  readonly codes: ReadonlyArray<Code> | RangeError
+}
+
 export class Compiled {
   /** @internal */
   constructor(
-    /** The program's source. */
+    /** The program's entry source. */
     readonly code: string,
     /** @internal */
     readonly source: Source,
     /** @internal */
     readonly codes: ReadonlyArray<Code> | RangeError,
+    /** Entry module name when compiled from linked sources. */
+    readonly entry?: string,
+    /** @internal */
+    readonly linked?: ReadonlyArray<CompiledModule>,
   ) {}
 }
 
+const compileModuleSafe = (mod: Parameters<typeof compileModule>[0]): ReadonlyArray<Code> | RangeError => {
+  try {
+    return compileModule(mod)
+  } catch (error) {
+    if (error instanceof RangeError) return error
+    if (isHostStackOverflow(error)) return new RangeError(error.message)
+    throw error
+  }
+}
+
 /**
- * Parses and compiles a program, or gives the diagnostic its run would fail with before running anything: an empty
- * program or a syntax error. Unsupported syntax still fails where it runs, as from source.
+ * Parses and compiles a program (a single source string, or linked named sources), or gives the diagnostic its run
+ * would fail with before running anything: an empty program, a syntax error, an unknown specifier, or a cycle.
+ * Unsupported syntax still fails where it runs, as from source.
  */
 export const compileProgram = (
-  code: string,
+  code: ProgramCode,
   options?: CompileOptions,
+  modules?: Readonly<Record<string, ModuleSpec>>,
 ): { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic } => {
-  if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
-  const key = (options?.typescript ? "ts:" : "js:") + code
-  const known = compiledTexts.get(key)
-  if (known !== undefined) {
-    compiledTexts.delete(key)
-    compiledTexts.set(key, known)
-    return { ok: true, compiled: known }
+  if (typeof code === "string") {
+    if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
+    const key = (options?.typescript ? "ts:" : "js:") + code
+    const known = compiledTexts.get(key)
+    if (known !== undefined) {
+      compiledTexts.delete(key)
+      compiledTexts.set(key, known)
+      return { ok: true, compiled: known }
+    }
+    const parsed = parseProgram(code, options)
+    if (!parsed.ok) return parsed
+    const compiled = new Compiled(code, parsed.source, compileCodes(parsed.source))
+    // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
+    if (code.length <= MAX_COMPILED_TEXT && !(compiled.codes instanceof RangeError)) {
+      if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
+      compiledTexts.set(key, compiled)
+    }
+    return { ok: true, compiled }
   }
-  const parsed = parseProgram(code, options)
-  if (!parsed.ok) return parsed
-  const compiled = new Compiled(code, parsed.source, compileCodes(parsed.source))
-  // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
-  if (code.length <= MAX_COMPILED_TEXT && !(compiled.codes instanceof RangeError)) {
-    if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
-    compiledTexts.set(key, compiled)
+  const linked = linkProgram(code, modules, options?.typescript === true)
+  if (!linked.ok) return linked
+  const compiledModules: Array<CompiledModule> = linked.graph.modules.map((mod) => ({
+    source: mod.source,
+    codes: compileModuleSafe(mod),
+  }))
+  const entryMod = compiledModules[compiledModules.length - 1]!
+  return {
+    ok: true,
+    compiled: new Compiled(entryMod.source.code, entryMod.source, entryMod.codes, linked.graph.entry, compiledModules),
   }
-  return { ok: true, compiled }
 }
 
 // Programs compiled recently, by text, most recent last: the one cache of program sources, used by runs and restores.
@@ -208,19 +248,25 @@ const MAX_COMPILED_TEXT = 100_000
 /** A program ready to run on the VM: nothing runs until `run`. */
 export const startProgram = <R>(
   setup: Setup<R>,
-  code: string | Compiled,
+  code: ProgramCode | Compiled,
   bindings?: Readonly<Record<string, Json>>,
   runId: string = crypto.randomUUID(),
   typescript?: boolean,
 ): Running<R> =>
   new Running(setup, 0, () => {
     const compiled =
-      typeof code === "string" ? compileProgram(code, typescript ? { typescript: true } : undefined) : { ok: true as const, compiled: code }
+      code instanceof Compiled
+        ? { ok: true as const, compiled: code }
+        : compileProgram(code, typescript ? { typescript: true } : undefined, setup.modules)
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
     const runtime = acquire(setup, run, bindings)
     runtime.vm.hosts.runId = runId
-    runtime.vm.start(compiled.compiled.source, compiled.compiled.codes)
+    if (compiled.compiled.linked !== undefined && compiled.compiled.entry !== undefined) {
+      runtime.vm.startLinked(compiled.compiled.entry, compiled.compiled.linked)
+    } else {
+      runtime.vm.start(compiled.compiled.source, compiled.compiled.codes)
+    }
     return [runtime, run] as const
   })
 
@@ -245,7 +291,7 @@ export const resumeProgram = <R>(
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
       const fresh = instantiate(resumed, run)
-      const snapshot = restoreInto(state, fresh.vm)
+      const snapshot = restoreInto(state, fresh.vm, resumed)
       for (const call of fresh.vm.calls()) {
         if (call.status !== "started") continue
         if (call.path === undefined || !(fresh.hosts?.resolve(call.path) instanceof DurableFn)) {
@@ -261,12 +307,17 @@ export const resumeProgram = <R>(
 }
 
 // A saved source comes from the same cache as a program's, so runs restored from the same program share its parse.
-const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
+const restoreInto = <R>(saved: unknown, vm: Vm, setup: Setup<R>): Snapshot =>
   vm.restore(saved, {
     parse: (code, typescript) => {
       const compiled = compileProgram(code, typescript ? { typescript: true } : undefined)
       if (!compiled.ok) throw new SnapshotError(`A saved source no longer parses: ${compiled.error.message}`)
       return compiled.compiled.source
+    },
+    compileLinked: (entry, sources) => {
+      const linked = linkProgram({ entry, sources }, setup.modules, false)
+      if (!linked.ok) throw new SnapshotError(`A saved module no longer links: ${linked.error.message}`)
+      return linked.graph.modules.map((mod) => ({ source: mod.source, codes: compileModule(mod) }))
     },
     interruption: () => new Interruption(),
   })
@@ -279,17 +330,31 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
 }
 
 // What binds a runtime to one run: the host globals made for it, its module names and its bindings.
-const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<string, Json>> | undefined) => ({
-  modules: setup.modules,
-  globals: (ctx: Interpreter<R>) => [
-    ...(setup.programGlobals?.(ctx) ?? []),
-    ...(setup.globals === undefined ? [] : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt)),
-  ],
-  bindings:
-    bindings === undefined
-      ? undefined
-      : (ctx: Interpreter<R>) => Object.entries(bindings).map(([name, value]) => [name, fromJson(ctx, value)] as const),
-})
+const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<string, Json>> | undefined) => {
+  let built:
+    | { readonly globals: ReadonlyArray<readonly [string, Value]>; readonly internal: ReadonlyArray<readonly [string, Value]> }
+    | undefined
+  const ensureHosts = (ctx: Interpreter<R>) =>
+    (built ??=
+      setup.globals === undefined && setup.internalGlobals === undefined
+        ? { globals: [], internal: [] }
+        : buildHostGlobals(
+            ctx,
+            setup.globals?.(run) ?? {},
+            setup.internalGlobals?.(run) ?? {},
+            setup.translate,
+            setup.adapt,
+          ))
+  return {
+    modules: setup.modules,
+    globals: (ctx: Interpreter<R>) => [...(setup.programGlobals?.(ctx) ?? []), ...ensureHosts(ctx).globals],
+    internalGlobals: (ctx: Interpreter<R>) => ensureHosts(ctx).internal,
+    bindings:
+      bindings === undefined
+        ? undefined
+        : (ctx: Interpreter<R>) => Object.entries(bindings).map(([name, value]) => [name, fromJson(ctx, value)] as const),
+  }
+}
 
 /**
  * A runtime for a new run: one an earlier run of this runtime left clean (see `release`), bound to this run, or a new
@@ -599,7 +664,7 @@ export class Running<R> {
     const restored = fromBytes(bytes)
     const run = { id: this.run_.id, metadata: header(restored).metadata }
     const fresh = instantiate(this.setup, run)
-    restoreInto(restored, fresh.vm)
+    restoreInto(restored, fresh.vm, this.setup)
     this.ctx = fresh
     this.run_ = run
     driver.vm = fresh.vm
@@ -631,7 +696,7 @@ export const parseProgram = (
   try {
     let program: Program
     if (typescript) {
-      const parsed = parseTypeScriptProgram(code, parseOptions, TsBigIntLimitParser)
+      const parsed = parseTypeScriptProgram(code, parseOptions, undefined, TsBigIntLimitParser)
       if (!parsed.ok) return parsed
       program = parsed.program
     } else {
@@ -663,7 +728,7 @@ const BIGINT_TOO_LARGE = "Maximum BigInt size exceeded"
 // Safari refuse with their own RangeError. Either way a literal past the limit fails to parse, at its start.
 type Tokenizer = { pos: number; value: unknown; raise(pos: number, message: string): never }
 type ReadNumber = (this: Tokenizer, arg: number | boolean) => void
-const BigIntLimitParser = Parser.extend((Base) => {
+export const BigIntLimitParser = Parser.extend((Base) => {
   const Limited = class extends Base {}
   const tokenizer = Limited.prototype as unknown as Record<"readNumber" | "readRadixNumber", ReadNumber>
   for (const name of ["readNumber", "readRadixNumber"] as const) {
@@ -682,12 +747,12 @@ const BigIntLimitParser = Parser.extend((Base) => {
   return Limited
 })
 
-const TsBigIntLimitParser = BigIntLimitParser.extend(tsPlugin)
+export const TsBigIntLimitParser = BigIntLimitParser.extend(tsPlugin)
 
 // Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
 type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }
 
-const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => {
+export const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => {
   const loc: unknown = (error as { loc?: unknown }).loc
   return (
     typeof loc === "object" &&
@@ -697,8 +762,8 @@ const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => 
   )
 }
 
-const parseDiagnostic = (error: AcornError): Diagnostic => {
-  const location = { line: error.loc.line, column: error.loc.column + 1 }
+export const parseDiagnostic = (error: AcornError, module?: string): Diagnostic => {
+  const location = { ...(module !== undefined ? { module } : {}), line: error.loc.line, column: error.loc.column + 1 }
   const reason = error.message.replace(/ \(\d+:\d+\)$/, "")
   if (reason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${reason}${formatLocation(location)}`, location }
   const feature = reason === "Unexpected character '@'"

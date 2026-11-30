@@ -50,6 +50,7 @@ fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
     Diagnostic {
         kind,
         message: crate::HostString::from_run_text(&message),
+        module: None,
         location: None,
         suggestions: Vec::new(),
     }

@@ -291,7 +291,7 @@ test("each field of a runtime and its VM is either built-ins, checked by clean, 
   // Kept for the next run: changing anything they hold makes the runtime not clean (`changed`, the protector).
   const builtIns = ["builtins", "prelude", "protector", "made", "intrinsicGlobals"]
   // Made again by `reset` and `attach` for every run.
-  const perRun = ["logs", "vm", "intrinsics", "hosts", "hostNamespaces", "sources", "globalScope", "modules", "moduleGlobals", "namespaces", "consoleState"]
+  const perRun = ["logs", "vm", "intrinsics", "hosts", "hostNamespaces", "sources", "globalScope", "internalGlobalScope", "modules", "moduleGlobals", "namespaces", "consoleState"]
   const ctx = new Interpreter<unknown>({ builtins: createBuiltins() })
   expect(Object.keys(ctx).sort()).toEqual([...builtIns, ...perRun].sort())
   const fields = ctx as unknown as Record<string, unknown>
@@ -304,7 +304,7 @@ test("each field of a runtime and its VM is either built-ins, checked by clean, 
   // A VM is never reused: each run gets a new one, so all of its fields are the run's. A new field still needs a
   // look: it must not hold anything shared with the built-ins that the run could change.
   expect(Object.keys(ctx.vm).sort()).toEqual(
-    ["ctx", "depth", "frames", "fuel", "hosts", "intrinsics", "outcome", "pool", "redo", "scheduler", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery"].sort(),
+    ["ctx", "depth", "entryModule", "frames", "fuel", "hosts", "intrinsics", "outcome", "pool", "redo", "scheduler", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery"].sort(),
   )
   expect(ctx.vm).toBeInstanceOf(Vm)
 })

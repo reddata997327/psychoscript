@@ -55,6 +55,7 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
             result: Err(psychoscript::Diagnostic {
                 kind: psychoscript::DiagnosticKind::ExecutionFailure,
                 message: i.to_string().into(),
+                module: None,
                 location: None,
                 suggestions: Vec::new(),
             }),

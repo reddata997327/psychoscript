@@ -4,7 +4,7 @@ import { globals } from "./globals.js"
 import type { Builtins } from "./intrinsics.js"
 import { IntrinsicNames } from "./intrinsic-names.js"
 import { type AstNode, type Binding, IteratorSymbol, PendingThrow } from "./model.js"
-import { isRuntimeModule, moduleName, resolveModule } from "./modules.js"
+import { isRuntimeModule, moduleName, type ModuleSpec, resolveModule } from "./modules.js"
 import { define, type HostNamespace, keys, peek, makingIntrinsics, nativeRule, Obj, Protector, type Value } from "./objects.js"
 import type { HostResult } from "../host.js"
 import { Prelude } from "../prelude/prelude.js"
@@ -44,8 +44,10 @@ export class Interpreter<R> {
   sources!: Map<string, Source>
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
   globalScope!: Map<string, Binding>
+  /** Host-internal globals visible only to host-marked sources (`host: true`). */
+  internalGlobalScope!: Map<string, Binding>
   private modules!: Map<string, Value>
-  private moduleGlobals!: Readonly<Record<string, string>>
+  private moduleGlobals!: Readonly<Record<string, ModuleSpec>>
   private namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
@@ -59,10 +61,12 @@ export class Interpreter<R> {
   constructor(options: {
     readonly builtins: Builtins
     readonly logs?: Array<string>
-    /** Module names that load a global, beyond its own name; see `Runtime.Options`. */
-    readonly modules?: Readonly<Record<string, string>> | undefined
+    /** Module names that load a global or source module; see `Runtime.Options`. */
+    readonly modules?: Readonly<Record<string, ModuleSpec>> | undefined
     /** The host's globals (extensions, a test harness): made again, the same way, when a saved run is restored. */
     readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    /** Host-internal globals visible only to host-marked sources. */
+    readonly internalGlobals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
     /** Data bound for this program, part of its saved state; host globals of the same name win. */
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
   }) {
@@ -108,6 +112,7 @@ export class Interpreter<R> {
     this.consoleState = { counts: new Map(), timers: new Map(), indent: "" }
     // Program code has no receiver: top-level `this` is undefined, as in a module.
     this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
+    this.internalGlobalScope = new Map<string, Binding>()
     this.intrinsics = this.names([])
     // The VM never runs host work itself, so it does not need the services that work runs with.
     this.vm = new Vm(this as Interpreter<unknown>)
@@ -116,16 +121,25 @@ export class Interpreter<R> {
   /** Binds the runtime, fresh or `reset`, to a run: its logs, module names, host globals and bindings. */
   attach(options: {
     readonly logs?: Array<string>
-    readonly modules?: Readonly<Record<string, string>> | undefined
+    readonly modules?: Readonly<Record<string, ModuleSpec>> | undefined
     readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    readonly internalGlobals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
   }): void {
     if (options.logs !== undefined) this.logs = options.logs
     this.moduleGlobals = options.modules ?? {}
     const hosts = options.globals?.(this) ?? []
-    if (hosts.length > 0) this.intrinsics = this.names(hosts)
+    const internalHosts = options.internalGlobals?.(this) ?? []
+    const allHostIntrinsics: ReadonlyArray<readonly [string, Value]> =
+      internalHosts.length === 0
+        ? hosts
+        : [...hosts, ...internalHosts.map(([name, value]) => [`\0internal:${name}`, value] as const)]
+    if (allHostIntrinsics.length > 0) this.intrinsics = this.names(allHostIntrinsics)
     for (const [name, value] of [...this.intrinsicGlobals, ...(options.bindings?.(this) ?? []), ...hosts]) {
       this.globalScope.set(name, { value })
+    }
+    for (const [name, value] of internalHosts) {
+      this.internalGlobalScope.set(name, { value })
     }
   }
 
@@ -145,13 +159,16 @@ export class Interpreter<R> {
   }
 
   /** A module, as `require` returns it and a default import binds it: a global, by its Node module name. */
-  module(specifier: string, site?: AstNode): Value {
-    const name = moduleName(specifier)
-    const cached = this.modules.get(name)
+  module(specifier: string, site?: AstNode, allowInternal = false): Value {
+    const cacheKey = allowInternal ? `\0host:${specifier}` : moduleName(specifier)
+    const cached = this.modules.get(cacheKey)
     if (cached !== undefined) return cached
-    const module = resolveModule(name, (global) => this.globalScope.get(global)?.value, this.moduleGlobals)
+    const lookupGlobal = allowInternal
+      ? (name: string) => this.internalGlobalScope.get(name)?.value ?? this.globalScope.get(name)?.value
+      : (name: string) => this.globalScope.get(name)?.value
+    const module = resolveModule(specifier, lookupGlobal, this.moduleGlobals, allowInternal)
     if (module === undefined) throw new PendingThrow("Error", cannotImport(specifier), site)
-    this.modules.set(name, module)
+    this.modules.set(cacheKey, module)
     return module
   }
 
@@ -159,16 +176,16 @@ export class Interpreter<R> {
    * What `import * as` and `import()` see: the module's own properties, and the module itself as `default`, the way
    * Node presents a CommonJS module.
    */
-  namespace(specifier: string, site?: AstNode): Obj {
-    const module = this.module(specifier, site)
-    const name = moduleName(specifier)
-    const cached = this.namespaces.get(name)
+  namespace(specifier: string, site?: AstNode, allowInternal = false): Obj {
+    const module = this.module(specifier, site, allowInternal)
+    const cacheKey = allowInternal ? `\0host:${specifier}` : moduleName(specifier)
+    const cached = this.namespaces.get(cacheKey)
     if (cached) return cached
     const namespace = new Obj(null)
     // Data only: making a namespace runs no program getter.
     if (module instanceof Obj) for (const key of keys(module)) define(namespace, key, peek(module, key))
     define(namespace, "default", module)
-    this.namespaces.set(name, namespace)
+    this.namespaces.set(cacheKey, namespace)
     return namespace
   }
 

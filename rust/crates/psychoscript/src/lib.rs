@@ -29,6 +29,7 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+mod link;
 mod native;
 mod nesting;
 mod object;
@@ -63,10 +64,11 @@ pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, TypedArray, TypedKind,
 };
+pub use link::{Source, Sources};
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
-pub use run::{Code, Compiled};
+pub use run::{Code, Compiled, ProgramSource};
 pub use runtime::{
-    CompileOptions, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
+    CompileOptions, Module, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
     TranslatePromises,
 };
 pub use serde_json::Value as Json;

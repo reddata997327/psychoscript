@@ -295,8 +295,9 @@ that compiled. A text that failed to compile is compiled again next time.
 
 Modern strict-mode JavaScript: `let`/`const`, destructuring, spread, arrow, async and generator functions (including
 async generators and `for await`), classes (fields, static members, getters and setters, `extends`, `super`), object
-literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
-globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
+literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, compile-time linked ES
+modules (`import`, `export`, named re-exports, default, `* as`, host sources, and host-internal globals), and
+`import`/`require` of host globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
 `Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
 `atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `Uint8Array`, Node's `Buffer`, and
 `console`.
@@ -319,8 +320,9 @@ Promise microtask scheduler, there is no built-in runtime environment.
 - **No ambient runtime or I/O APIs.** There is no `fetch`, `fs`, `process`, `AbortController`, `EventTarget`,
   `Request`/`Response`/`Blob`, `WebSocket`, `Worker`, `crypto.subtle`, `Intl`, or DOM. Anything outside the program
   must be passed in as a host global.
-- **No module loader or `export`.** `import` and `require` only bind host globals (and configured module aliases) before
-  execution starts. Programs can't load files or packages from disk, and `export` is a syntax error.
+- **No dynamic file or package loader.** Programs can't read files or install packages from disk. Single-string
+  programs bind host globals via `import`/`require` (and reject `export`); multi-module programs pass all named sources
+  at compile time (`{ entry, sources }`), resolving relative imports, exports, and runtime-configured `modules` statically.
 - **No passing program functions to the host (yet).** Host call arguments are copied across the boundary, so guest
   callbacks can't be passed to host functions today (and host objects aren't classes). Passing program functions to the
   host will be supported in the future.
@@ -341,7 +343,9 @@ Unsupported syntax fails before the program runs, with a hint.
 - **Non-erasable TypeScript syntax:** pass `{ typescript: true }` to `execute`, `program`, `compile` or
   `parseProgram` to run erasable TypeScript (type annotations, `interface`, `type`, `as`, `satisfies`, `!`,
   generics, `import type`/`export type`, `declare`, type-only `namespace`, and class member modifiers are erased at
-  compile time). Syntax with runtime meaning (`enum`, `namespace` with values, parameter properties, decorators,
+  compile time). In linked-module programs, `.ts`/`.mts` sources default to TypeScript mode (overridable per source
+  with `typescript`, so a program can mix `.ts` and `.js` files). Syntax with runtime meaning (`enum`, `namespace`
+  with values, parameter properties, decorators,
   `import x = require`, `export =`, and `<T>expr` assertions) is refused with `UnsupportedSyntax` at its line.
 
 ## Determinism
