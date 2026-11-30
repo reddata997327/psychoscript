@@ -73,6 +73,7 @@ Only Rust has:
 - Regular expressions the run's limits stop: a search stops at `timeout_ms` or `slice_ms`, whatever it spends its time on, and so does the parse of a pattern (see Design, and Known issues for the rest of a compile); the reference's, its host engine's, can't be interrupted.
 - A cap on a regular expression's pattern: [`Limits::max_regex_pattern_length`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), in UTF-16 code units; a longer pattern is a `SyntaxError` where the program makes it. By default 64 KiB for a run with `timeout_ms` or `slice_ms`, and none for a run without.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
+- Locations and call stacks on budget stops and diagnostics: [`Diagnostic::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) and [`Diagnostic::stack`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) carry the line and caller frames where `SliceExceeded`, `TimeoutExceeded`, `MemoryLimitExceeded`, and uncaught errors stopped (respecting `Runtime::program_lines`).
 
 Only TypeScript has:
 

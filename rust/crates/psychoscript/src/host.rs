@@ -685,12 +685,10 @@ pub fn handled(vm: &mut Vm, p: Id) {
 /// Stops the run at once: it ends interrupted, and calls still running are interrupted with it.
 pub fn interrupt(vm: &mut Vm) {
     vm.host.interrupted = true;
-    if vm.fatal.is_none() {
-        vm.fatal = Some((
-            DiagnosticKind::ExecutionFailure,
-            crate::diagnostic::Interrupted.to_string(),
-        ));
-    }
+    vm.set_fatal(
+        DiagnosticKind::ExecutionFailure,
+        crate::diagnostic::Interrupted.to_string(),
+    );
 }
 
 /// Settles a host call's promise with what it ended with.
@@ -1123,12 +1121,12 @@ fn block(vm: &mut Vm, work: BoxFuture<'static, HostResult>) -> HostResult {
             Err(HostValue::Undefined)
         }
         None => {
-            vm.fatal = Some((
+            vm.set_fatal(
                 DiagnosticKind::ExecutionFailure,
                 "A synchronous host function waits for work that isn't ready, which a thread can't wait for on \
                  wasm32: return it as a promise instead (`Returned::Pending`), or make the function async."
                     .into(),
-            ));
+            );
             Err(HostValue::Undefined)
         }
     }

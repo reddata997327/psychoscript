@@ -800,9 +800,10 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       `stack` is first read, so a subclass constructor that sets `this.name` shows in it; the value is then fixed until
       assigned. The header reads `name` and `message` as data: a program getter there is not run and reads as
       `undefined`, as in Bun (Node runs it). `stack` is a data property, as in Bun (Node's is an accessor).
-      `new Error()` lists up to 10 program frames, innermost first (built-in frames are skipped, and top-level code is
-      a bare `at <program>:line:col`); a built-in or host function failure has at most one line at the expression that
-      raised it or the `await` that observed it. A host Error's own `stack` never crosses, so no host path appears.
+      `new Error()` and failures raised by the interpreter or built-ins list up to 10 program frames, innermost first
+      (built-in frames are skipped, and top-level code is a bare `at <program>:line:col`); an asynchronous host
+      function failure has one line at the `await` that observed it. A host Error's own `stack` never crosses, so no
+      host path appears.
 - [ ] `Error.captureStackTrace`, `Error.stackTraceLimit`, and `at async` frames across an `await`.
 - [x] `instanceof` against any constructor with a `prototype`, including every built-in and `Function`.
 - [x] Derived error constructors extend `Error` itself: `Object.getPrototypeOf(TypeError) === Error`, so

@@ -10,22 +10,44 @@ use crate::vm::{FrameKind, Vm};
 /// How many frames a `stack` shows, as V8's `Error.stackTraceLimit`.
 const STACK_LIMIT: usize = 10;
 
+/// A `stack` line at a line and column of the source `label` names.
+fn stack_text(label: &str, (line, column): (u32, u32), name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("\n    at {n} ({label}:{line}:{column})"),
+        None => format!("\n    at {label}:{line}:{column}"),
+    }
+}
+
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
     /// `<anonymous>`), the program's own without one, each at the site it is at. Native and internal frames are left
     /// out; host-marked module frames are omitted when at least one non-host frame is on the stack.
     pub(crate) fn stack_trace(&mut self) -> String {
-        let program = self.format_stack(true);
+        self.stack_trace_at(None)
+    }
+
+    /// Like [`Self::stack_trace`], overriding the innermost shown frame's site with `top`, a `(source, offset)`
+    /// (preserving sub-expression precision such as a member read's target, or `Runtime::program_lines` and
+    /// host-module redirection). When no program frame is on the stack, falls back to a single line at `top`.
+    pub(crate) fn stack_trace_at(&mut self, top: Option<(u32, u32)>) -> String {
+        let program = self.format_stack(true, top);
         if !program.is_empty() {
             return program;
         }
-        self.format_stack(false)
+        let all = self.format_stack(false, top);
+        if !all.is_empty() {
+            return all;
+        }
+        top.map(|(source, offset)| self.stack_line(source, offset, None))
+            .unwrap_or_default()
     }
 
-    fn format_stack(&mut self, skip_host: bool) -> String {
-        let mut trace = String::new();
-        let mut shown = 0;
+    fn format_stack(&mut self, skip_host: bool, top: Option<(u32, u32)>) -> String {
+        let mut sites: Vec<(u32, u32, Option<String>)> = Vec::new();
+        let only_program =
+            self.program.is_some() && top.is_some_and(|(src, o)| self.in_program(src, o));
         for i in (0..self.frames.len()).rev() {
+            let shown = sites.len();
             if shown == STACK_LIMIT {
                 break;
             }
@@ -36,10 +58,18 @@ impl Vm {
             if skip_host && f.func.is_host {
                 continue;
             }
-            let Some(offset) = f.func.pos.get(f.pc.saturating_sub(1)).copied() else {
+            let Some(frame_offset) = f.func.pos.get(f.pc.saturating_sub(1)).copied() else {
                 continue;
             };
-            let source = f.func.source;
+            let frame_source = f.func.source;
+            if only_program && shown == 0 && !self.in_program(frame_source, frame_offset) {
+                continue;
+            }
+            let (source, offset) = if shown == 0 {
+                top.unwrap_or((frame_source, frame_offset))
+            } else {
+                (frame_source, frame_offset)
+            };
             let name = if f.func.is_program || f.func.is_module {
                 None
             } else {
@@ -60,21 +90,41 @@ impl Vm {
                     name
                 })
             };
-            trace.push_str(&self.stack_line(source, offset, name.as_deref()));
-            shown += 1;
+            sites.push((source, offset, name));
         }
-        trace
+        // The lines of every frame in one pass over each source they are in: a failure the program catches is located
+        // as cheaply with its callers as it was without them.
+        let mut at = vec![(1, 1); sites.len()];
+        let mut sources: Vec<u32> = sites.iter().map(|s| s.0).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        for source in sources {
+            let (frames, offsets): (Vec<usize>, Vec<u32>) = sites
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.0 == source)
+                .map(|(i, s)| (i, s.1))
+                .unzip();
+            let lines = crate::run::line_cols(self.source_code(source), &offsets);
+            for (i, line) in frames.into_iter().zip(lines) {
+                at[i] = line;
+            }
+        }
+        sites
+            .iter()
+            .zip(at)
+            .map(|((source, _, name), at)| {
+                let label = self.source_name(*source).unwrap_or("<program>");
+                stack_text(label, at, name.as_deref())
+            })
+            .collect()
     }
 
     /// One `stack` line for a site of the program: `at name (<module>:line:col)`, or `at <module>:line:col`.
     pub(crate) fn stack_line(&self, source: u32, offset: u32, name: Option<&str>) -> String {
-        let code = self.source_code(source);
         let label = self.source_name(source).unwrap_or("<program>");
-        let (line, column) = crate::run::line_col(code, offset);
-        match name {
-            Some(n) => format!("\n    at {n} ({label}:{line}:{column})"),
-            None => format!("\n    at {label}:{line}:{column}"),
-        }
+        let at = crate::run::line_col(self.source_code(source), offset);
+        stack_text(label, at, name)
     }
 
     /// Gives the new error `id` its `stack`, its lines `trace`, after the properties it has so far.
@@ -128,7 +178,8 @@ impl Vm {
         self.heap[id as usize].props.items[i].set_value(text);
     }
 
-    /// Points the lines of a failure's `stack` not read yet at the site `(source, offset)` it failed at, once it has one.
+    /// Points the lines of a failure's `stack` not read yet at the site `(source, offset)` it failed at and its
+    /// callers, once it has one.
     pub(crate) fn locate_stack(&mut self, id: Id, source: u32, offset: u32) {
         let sk = self.names.stack;
         let Some(i) = self.heap[id as usize].props.find(sk) else {
@@ -140,8 +191,8 @@ impl Vm {
         {
             return;
         }
-        let line = self.stack_line(source, offset, None);
-        let text = self.string_val(line);
+        let trace = self.stack_trace_at(Some((source, offset)));
+        let text = self.string_val(trace);
         self.heap[id as usize].props.items[i].set_value(text);
     }
 

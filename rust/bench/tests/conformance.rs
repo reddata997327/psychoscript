@@ -58,6 +58,7 @@ fn check(name: &str, code: &str, expected: &Json, future: bool) -> Result<(), St
                 module: None,
                 location: None,
                 suggestions: Vec::new(),
+                stack: None,
             }),
             warnings: Vec::new(),
             logs: Vec::new(),

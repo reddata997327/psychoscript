@@ -53,6 +53,7 @@ fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
         module: None,
         location: None,
         suggestions: Vec::new(),
+        stack: None,
     }
 }
 
@@ -102,7 +103,7 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
         }
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
-        (Some((kind, message)), _) => Err(diagnostic(kind, message)),
+        (Some(f), _) => Err(diagnostic(f.kind, f.message)),
         (None, Some(Ok(v))) => match convert::to_json(&mut vm, &v) {
             Ok(_) => Ok(()),
             Err(e) => Err(failure(&mut vm, &e)),

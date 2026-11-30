@@ -1,7 +1,8 @@
 import type { Diagnostic } from "./runtime/model.js"
-import { normalizeError, locate } from "./runtime/errors.js"
+import { normalizeError, locate, stackFrame } from "./runtime/errors.js"
 import { MAX_PENDING_PROMISES } from "./runtime/limits.js"
-import { type AstNode, IteratorSymbol, rangeError, typeError } from "./runtime/model.js"
+import { type AstNode, IteratorSymbol, PendingThrow, rangeError, typeError } from "./runtime/model.js"
+import { inPrelude } from "./runtime/source.js"
 import {
   access,
   Arr,
@@ -172,6 +173,15 @@ export class VmScheduler {
     promise.result = completion.ok ? completion.value : completion.error
     const reactions = promise.reactions
     promise.reactions = []
+    if (
+      !completion.ok &&
+      completion.error instanceof PendingThrow &&
+      completion.error.trace === undefined &&
+      completion.error.node?.loc &&
+      !inPrelude(completion.error.node)
+    ) {
+      completion.error.trace = stackFrame(completion.error.node)
+    }
     if (!completion.ok && !promise.handled && !(completion.error instanceof Interruption)) {
       const failure = normalizeError(completion.error)
       this.unhandled.set(promise, {

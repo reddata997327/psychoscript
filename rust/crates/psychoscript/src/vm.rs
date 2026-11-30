@@ -232,6 +232,16 @@ pub struct Realm {
     pub std: crate::builtins::StdProtos,
 }
 
+/// An uncatchable stop of the run (a budget, an interruption, or an internal limit), with the source site and call
+/// frames where it stopped when frames were active.
+#[derive(Clone, Debug)]
+pub struct Fatal {
+    pub kind: DiagnosticKind,
+    pub message: String,
+    pub site: Option<(u32, u32)>,
+    pub stack: Option<String>,
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub cells: Vec<Slot>,
@@ -270,7 +280,7 @@ pub struct Vm {
     /// Steps left before `budget_out`: the nearer of the reference's fuel and this VM's own check of the clock and of
     /// suspend requests, both kept in `host.meter`.
     budget: i32,
-    pub fatal: Option<(DiagnosticKind, String)>,
+    pub fatal: Option<Box<Fatal>>,
     pub outcome: Option<Result<Value, Value>>,
     /// The program's result once it has crossed to the host.
     pub result_json: Option<crate::Json>,
@@ -628,15 +638,33 @@ impl Vm {
         self.gc.disown_suspend();
     }
 
+    /// Records a fatal stop with the current source location and call stack when frames are active.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_fatal(&mut self, kind: DiagnosticKind, message: String) {
+        if self.fatal.is_some() {
+            return;
+        }
+        let site = self.call_source_site();
+        let trace = self.stack_trace_at(site);
+        let stack = (!trace.is_empty()).then(|| trace.trim_start_matches('\n').to_owned());
+        self.fatal = Some(Box::new(Fatal {
+            kind,
+            message,
+            site,
+            stack,
+        }));
+    }
+
     /// A run whose objects or strings, freed slots reused first, reach their cap is stopped here: it ends at its next
     /// fuel check.
     #[cold]
     pub fn out_of_memory(&mut self) {
         if self.fatal.is_none() {
-            self.fatal = Some((
+            self.set_fatal(
                 DiagnosticKind::ExecutionFailure,
                 "Execution exceeded its memory limit.".into(),
-            ));
+            );
             self.stop_soon();
         }
     }
@@ -852,6 +880,17 @@ impl Vm {
     fn tick(&mut self) -> Result<(), Value> {
         self.budget -= 1;
         if self.budget <= 0 {
+            return self.budget_out(true);
+        }
+        Ok(())
+    }
+
+    /// Like `tick`, flushing the running frame's `pc` on the cold path so a budget stop names the exact loop site.
+    #[inline]
+    fn tick_pc(&mut self, fi: usize, pc: usize) -> Result<(), Value> {
+        self.budget -= 1;
+        if self.budget <= 0 {
+            self.frames[fi].pc = pc;
             return self.budget_out(true);
         }
         Ok(())
@@ -1252,18 +1291,18 @@ impl Vm {
                 true => self.cpu_over(ms),
             }
         {
-            self.fatal = Some((
+            self.set_fatal(
                 DiagnosticKind::TimeoutExceeded,
                 format!("Execution timed out after {ms}ms."),
-            ));
+            );
             return Err(Value::Undef);
         }
         if self.slice.is_some() && self.slice_over() {
             let ms = self.limits.slice_ms.unwrap_or_default();
-            self.fatal = Some((
+            self.set_fatal(
                 DiagnosticKind::SliceExceeded,
                 format!("The program ran longer than {ms}ms without awaiting."),
-            ));
+            );
             return Err(Value::Undef);
         }
         Ok(())
@@ -1872,7 +1911,7 @@ impl Vm {
     }
 
     /// Whether `(source, offset)` is in the program's own code (non-host module and within `Runtime::program_lines`).
-    fn in_program(&self, source: u32, offset: u32) -> bool {
+    pub(crate) fn in_program(&self, source: u32, offset: u32) -> bool {
         if self.sources.get(source as usize).is_some_and(|s| s.host) {
             return false;
         }
@@ -4248,7 +4287,7 @@ impl Vm {
 
                     Op::Jump(t) => {
                         if (t as usize) < pc {
-                            tri!(self.tick());
+                            tri!(self.tick_pc(fi, pc));
                             if self.suspend_wanted && resumable && !self.gc_point() {
                                 self.frames[fi].pc = t as usize;
                                 self.suspended = true;
@@ -4299,7 +4338,7 @@ impl Vm {
                         let v = self.pop();
                         if self.truthy(&v) {
                             if (t as usize) < pc {
-                                tri!(self.tick());
+                                tri!(self.tick_pc(fi, pc));
                                 if self.suspend_wanted && resumable && !self.gc_point() {
                                     self.frames[fi].pc = t as usize;
                                     self.suspended = true;
@@ -4413,9 +4452,9 @@ impl Vm {
                     }
                     Op::Return => {
                         let v = self.pop();
-                        let frame = self.frames.pop().expect("frame");
                         // A plain function's return, the common one, needs none of what follows.
-                        if let FrameKind::Normal | FrameKind::Native(..) = frame.kind {
+                        if let FrameKind::Normal | FrameKind::Native(..) = self.frames[fi].kind {
+                            let frame = self.frames.pop().expect("frame");
                             self.stack.truncate(frame.base - 2);
                             self.handlers.truncate(frame.hbase as usize);
                             let is_base = frame.is_base;
@@ -4426,13 +4465,16 @@ impl Vm {
                             self.push(v);
                             continue 'outer;
                         }
-                        // The program's body ends: its bindings are measured before they go.
-                        if let FrameKind::Async(c) = frame.kind
+                        // The program's body ends: its bindings are measured before they go, while the frame is still
+                        // on the stack so an over-limit stop records its location and stack.
+                        if let FrameKind::Async(c) = self.frames[fi].kind
                             && self.heap_meter.is_some()
                             && self.coroutines[c as usize].promise.is_none()
                         {
+                            self.frames[fi].pc = pc;
                             self.heap_body_end(v);
                         }
+                        let frame = self.frames.pop().expect("frame");
                         self.stack.truncate(frame.base - 2);
                         self.handlers.truncate(frame.hbase as usize);
                         let result = match frame.kind {

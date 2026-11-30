@@ -212,6 +212,7 @@ fn diag(
         module: module.map(str::to_owned),
         location,
         suggestions: Vec::new(),
+        stack: None,
     }
 }
 

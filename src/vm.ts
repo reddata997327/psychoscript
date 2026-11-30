@@ -2,6 +2,7 @@ import { parse, type Expression, type MemberExpression, type NewExpression } fro
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame } from "./runtime/errors.js"
+import { inPrelude } from "./runtime/source.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
 import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_SPARSE_ARRAY_LENGTH } from "./runtime/limits.js"
@@ -601,7 +602,7 @@ export class Vm {
   }
 
   /** The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`. */
-  stackTrace(): string {
+  stackTrace(topSite?: AstNode): string {
     const format = (skipHost: boolean): string => {
       let trace = ""
       let shown = 0
@@ -610,7 +611,8 @@ export class Vm {
         const code = frame.code
         if ((code.flags & CodeFlags.INTERNAL) !== 0) continue
         if (skipHost && (code.flags & CodeFlags.HOST) !== 0) continue
-        const site = code.siteAt(frame.pc)
+        const useTop = shown === 0 && topSite?.loc && !inPrelude(topSite) && (!skipHost || !inHostSource(topSite))
+        const site = useTop ? topSite : code.siteAt(frame.pc)
         if (!site?.loc) continue
         const name = frame.fn ? peek(frame.fn, "name") : undefined
         trace += stackFrame(
@@ -622,7 +624,11 @@ export class Vm {
       return trace
     }
     const program = format(true)
-    return program.length > 0 ? program : format(false)
+    if (program.length > 0) return program
+    const all = format(false)
+    if (all.length > 0) return all
+    if (topSite?.loc && !inPrelude(topSite)) return stackFrame(topSite)
+    return ""
   }
 
   private exec(): number {
@@ -2483,7 +2489,14 @@ export class Vm {
     // An interruption skips every handler, but still completes each frame by its mode: a frame that settles a
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
     const interrupted = rawError instanceof Interruption
-    const error = interrupted ? rawError : locate(rawError, this.currentSite())
+    const site = this.currentSite()
+    const error = interrupted
+      ? rawError
+      : locate(rawError, site, () =>
+          this.stackTrace(
+            rawError instanceof PendingThrow && rawError.node && !inPrelude(rawError.node) ? rawError.node : site,
+          ),
+        )
     this.redo = undefined
 
     if (this.frames.length === 0) {

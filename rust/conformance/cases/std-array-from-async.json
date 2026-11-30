@@ -85,7 +85,7 @@
     ],
     [
       "Iterator next must be a function.",
-      "TypeError: Iterator next must be a function.\n    at <program>:26:58"
+      "TypeError: Iterator next must be a function.\n    at <anonymous> (<program>:26:58)\n    at <program>:27:15"
     ],
     5
   ],
