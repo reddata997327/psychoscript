@@ -210,7 +210,7 @@ pub(crate) fn compile_linked(
     let levels = own
         .chain(runtime)
         .filter(|code| code.len() <= compiler::MAX_SOURCE_BYTES)
-        .map(crate::nesting::bound)
+        .map(|code| crate::nesting::bound(code, false))
         .max()
         .unwrap_or(0);
     crate::run::on_compile_stack(levels, || link(input, runtime_modules, atoms))

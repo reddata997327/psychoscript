@@ -15,16 +15,31 @@ export class Source {
   readonly moduleName: string | undefined
   /** Whether this source belongs to the host: errors inside it locate at the nearest non-host frame. */
   readonly host: boolean
+  /** Whether this source was parsed with erasable TypeScript syntax stripped. */
+  readonly typescript: boolean
 
   constructor(
     readonly id: string,
     readonly code: string,
     program: Program | (() => Program),
-    options?: { readonly moduleName?: string | undefined; readonly host?: boolean | undefined },
+    options?:
+      | boolean
+      | {
+          readonly moduleName?: string | undefined
+          readonly host?: boolean | undefined
+          readonly typescript?: boolean | undefined
+        },
   ) {
     this.tree = program
-    this.moduleName = options?.moduleName
-    this.host = options?.host ?? false
+    if (typeof options === "boolean") {
+      this.typescript = options
+      this.moduleName = undefined
+      this.host = false
+    } else {
+      this.typescript = options?.typescript ?? false
+      this.moduleName = options?.moduleName
+      this.host = options?.host ?? false
+    }
     if (typeof program !== "function") this.numbered = numberNodes(program, this)
   }
 

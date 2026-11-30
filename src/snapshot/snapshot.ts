@@ -47,6 +47,7 @@ export type Header = {
     readonly code: string
     readonly hash: string
     readonly bytecode: string
+    readonly typescript?: boolean
     readonly host?: boolean
   }>
   readonly limits: {
@@ -80,6 +81,9 @@ const array = (value: unknown, what: string): ReadonlyArray<unknown> =>
 
 const string = (value: unknown, what: string): string =>
   typeof value === "string" ? value : fail(`${what} is not text.`)
+
+const boolean = (value: unknown, what: string): boolean =>
+  typeof value === "boolean" ? value : fail(`${what} is not a boolean.`)
 
 const number = (value: unknown, what: string): number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fail(`${what} is not a number.`)
@@ -115,6 +119,7 @@ export const validate = (saved: unknown): Snapshot => {
         code: string(source.code, "a source"),
         hash: string(source.hash, "a source hash"),
         bytecode: string(source.bytecode, "a bytecode hash"),
+        ...(source.typescript === undefined ? {} : { typescript: boolean(source.typescript, "a source typescript flag") }),
         ...(host ? { host: true } : {}),
       }
     }),

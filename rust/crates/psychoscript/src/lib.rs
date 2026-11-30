@@ -68,7 +68,8 @@ pub use link::{Source, Sources};
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use run::{Code, Compiled, ProgramSource};
 pub use runtime::{
-    Module, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
+    CompileOptions, Module, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
+    TranslatePromises,
 };
 pub use serde_json::Value as Json;
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};

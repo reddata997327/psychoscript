@@ -18,7 +18,8 @@ import { compileModule } from "../compiler/compile.js"
 import { linkProgram } from "../compiler/link.js"
 import { compileCodes, type Vm } from "../vm.js"
 import type { Code } from "../code.js"
-import type { Translate } from "../runtime.js"
+import type { CompileOptions, Translate } from "../runtime.js"
+import { parseTypeScriptProgram, tsPlugin } from "../compiler/typescript.js"
 
 /**
  * A suspend that failed, leaving the run running: `running` names each host call that blocked it by its key and its
@@ -202,23 +203,25 @@ const compileModuleSafe = (mod: Parameters<typeof compileModule>[0]): ReadonlyAr
  */
 export const compileProgram = (
   code: ProgramCode,
+  options?: CompileOptions,
   modules?: Readonly<Record<string, ModuleSpec>>,
 ): { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic } => {
   if (typeof code === "string") {
     if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
-    const known = compiledTexts.get(code)
+    const key = (options?.typescript ? "ts:" : "js:") + code
+    const known = compiledTexts.get(key)
     if (known !== undefined) {
-      compiledTexts.delete(code)
-      compiledTexts.set(code, known)
+      compiledTexts.delete(key)
+      compiledTexts.set(key, known)
       return { ok: true, compiled: known }
     }
-    const parsed = parseProgram(code)
+    const parsed = parseProgram(code, options)
     if (!parsed.ok) return parsed
     const compiled = new Compiled(code, parsed.source, compileCodes(parsed.source))
     // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
     if (code.length <= MAX_COMPILED_TEXT && !(compiled.codes instanceof RangeError)) {
       if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
-      compiledTexts.set(code, compiled)
+      compiledTexts.set(key, compiled)
     }
     return { ok: true, compiled }
   }
@@ -248,9 +251,13 @@ export const startProgram = <R>(
   code: ProgramCode | Compiled,
   bindings?: Readonly<Record<string, Json>>,
   runId: string = crypto.randomUUID(),
+  typescript?: boolean,
 ): Running<R> =>
   new Running(setup, 0, () => {
-    const compiled = code instanceof Compiled ? { ok: true as const, compiled: code } : compileProgram(code, setup.modules)
+    const compiled =
+      code instanceof Compiled
+        ? { ok: true as const, compiled: code }
+        : compileProgram(code, typescript ? { typescript: true } : undefined, setup.modules)
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
     const runtime = acquire(setup, run, bindings)
@@ -302,8 +309,8 @@ export const resumeProgram = <R>(
 // A saved source comes from the same cache as a program's, so runs restored from the same program share its parse.
 const restoreInto = <R>(saved: unknown, vm: Vm, setup: Setup<R>): Snapshot =>
   vm.restore(saved, {
-    parse: (code) => {
-      const compiled = compileProgram(code)
+    parse: (code, typescript) => {
+      const compiled = compileProgram(code, typescript ? { typescript: true } : undefined)
       if (!compiled.ok) throw new SnapshotError(`A saved source no longer parses: ${compiled.error.message}`)
       return compiled.compiled.source
     },
@@ -674,17 +681,27 @@ const attempt = <A>(run: () => A): { ok: true; value: A } | { ok: false; error: 
 
 export const parseProgram = (
   code: string,
+  options?: CompileOptions,
 ): { ok: true; program: Program; source: Source } | { ok: false; error: Diagnostic } => {
+  const typescript = options?.typescript === true
+  const parseOptions = {
+    ecmaVersion: "latest" as const,
+    sourceType: "script" as const,
+    allowReturnOutsideFunction: true,
+    allowAwaitOutsideFunction: true,
+    // Imports bind globals by module name; scripts keep sloppy-mode semantics, which module source would make strict.
+    allowImportExportEverywhere: true,
+    locations: true,
+  }
   try {
-    const program = BigIntLimitParser.parse(code, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      allowReturnOutsideFunction: true,
-      allowAwaitOutsideFunction: true,
-      // Imports bind globals by module name; scripts keep sloppy-mode semantics, which module source would make strict.
-      allowImportExportEverywhere: true,
-      locations: true,
-    })
+    let program: Program
+    if (typescript) {
+      const parsed = parseTypeScriptProgram(code, parseOptions, TsBigIntLimitParser)
+      if (!parsed.ok) return parsed
+      program = parsed.program
+    } else {
+      program = BigIntLimitParser.parse(code, parseOptions)
+    }
     const exported = program.body.find((statement) => statement.type.startsWith("Export"))
     if (exported) {
       const location = sourceLocation(exported)
@@ -697,7 +714,7 @@ export const parseProgram = (
         },
       }
     }
-    return { ok: true, program, source: new Source("main", code, program) }
+    return { ok: true, program, source: new Source("main", code, program, typescript) }
   } catch (error) {
     // Only acorn's own syntax errors become a located ParseError; anything else keeps the generic failure path.
     if (!(error instanceof SyntaxError) || !isAcornError(error)) throw error
@@ -729,6 +746,8 @@ export const BigIntLimitParser = Parser.extend((Base) => {
   }
   return Limited
 })
+
+const TsBigIntLimitParser = BigIntLimitParser.extend(tsPlugin)
 
 // Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
 type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }

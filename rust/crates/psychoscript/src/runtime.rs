@@ -212,11 +212,34 @@ pub enum TranslatePromises {
     Await,
 }
 
+/// Options for [`Runtime::compile_with`], the reference's `CompileOptions`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub(crate) typescript: bool,
+}
+
+impl CompileOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse the source as TypeScript and erase type-only syntax (annotations, `interface`, `type`, `as`,
+    /// `satisfies`, `!`, generics, `import type`/`export type`, `declare`, and class member modifiers).
+    /// Non-erasable syntax (`enum`, `namespace` with values, parameter properties, decorators,
+    /// `import x = require`) fails with [`DiagnosticKind::UnsupportedSyntax`](crate::DiagnosticKind::UnsupportedSyntax).
+    /// Defaults to `false` (plain JavaScript).
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
+        self
+    }
+}
+
 /// Options for one program: [`Runtime::program`], [`Runtime::execute_with`], the reference's `ProgramOptions`.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramOptions {
     pub(crate) bindings: Vec<(HostString, Data)>,
     pub(crate) run_id: Option<String>,
+    pub(crate) typescript: bool,
 }
 
 impl ProgramOptions {
@@ -241,6 +264,13 @@ impl ProgramOptions {
     /// Names this run's host calls (`<run_id>:<callId>`); a random UUID by default.
     pub fn run_id(mut self, run_id: impl Into<String>) -> Self {
         self.run_id = Some(run_id.into());
+        self
+    }
+
+    /// Parse the source as TypeScript and erase type-only syntax; see [`CompileOptions::typescript`].
+    /// Ignored when running an already-[compiled](Runtime::compile_with) program.
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
         self
     }
 }
@@ -414,7 +444,16 @@ impl Runtime {
     /// the diagnostic a run of it would fail with first (an empty program, a syntax error, an unknown specifier, or a
     /// cycle). Unsupported syntax still fails where it runs, as from source.
     pub fn compile<'c>(&self, code: impl Into<ProgramSource<'c>>) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_input(code.into(), &self.setup.modules)
+        self.compile_with(code, &CompileOptions::default())
+    }
+
+    /// [`Runtime::compile`] with [`CompileOptions`], such as TypeScript mode.
+    pub fn compile_with<'c>(
+        &self,
+        code: impl Into<ProgramSource<'c>>,
+        options: &CompileOptions,
+    ) -> Result<Compiled, Diagnostic> {
+        crate::run::compile_input(code.into(), options.typescript, &self.setup.modules)
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals

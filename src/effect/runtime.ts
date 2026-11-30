@@ -19,6 +19,7 @@ import {
   type Suspended,
 } from "../runtime/execute.js"
 import {
+  type CompileOptions,
   type Globals,
   makeSetup,
   type Options,
@@ -31,6 +32,7 @@ import { SnapshotError } from "../snapshot/snapshot.js"
 export { Compiled, SuspendError }
 export type { Outcome, Result, Run, Suspended }
 export type {
+  CompileOptions,
   Globals,
   Limits,
   ModuleSpec,
@@ -56,6 +58,7 @@ export type Runtime<R = never> = {
    */
   readonly compile: (
     code: ProgramCode,
+    options?: CompileOptions,
   ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -102,13 +105,13 @@ export const make = <const G extends Globals = {}, const I extends Globals = {}>
   type R = Services<G> | Services<I>
   const setup = { ...makeSetup<R>(options), adapt }
   const program = (code: ProgramCode | Compiled, programOptions?: ProgramOptions): Program<R> =>
-    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
+    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript)))
   return {
     execute: (code, programOptions) =>
       Effect.flatMap(Effect.context<R>(), (services) =>
         fromPromise((signal) =>
           finishExecution(
-            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
+            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript)).run({
               signal,
               context: services,
             }),
@@ -116,7 +119,7 @@ export const make = <const G extends Globals = {}, const I extends Globals = {}>
         ),
       ) as Effect.Effect<Result, never, R>,
     program,
-    compile: (code) => compileProgram(code, setup.modules),
+    compile: (code, compileOptions) => compileProgram(code, compileOptions, setup.modules),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,
   }
 }

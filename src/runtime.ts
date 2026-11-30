@@ -17,6 +17,7 @@ import {
   type Suspended,
 } from "./runtime/execute.js"
 import {
+  type CompileOptions,
   type Globals,
   makeSetup,
   type Options,
@@ -28,6 +29,7 @@ import {
 export { Compiled, SuspendError }
 export type { Outcome, Result, Run, Suspended }
 export type {
+  CompileOptions,
   Globals,
   Limits,
   ModuleSpec,
@@ -64,6 +66,7 @@ export type Runtime = {
    */
   readonly compile: (
     code: ProgramCode,
+    options?: CompileOptions,
   ) => { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -98,12 +101,12 @@ export const make = <const G extends Globals = {}, const I extends Globals = {}>
 ): Runtime => {
   const setup = makeSetup<never>(options)
   const start = (code: ProgramCode | Compiled, programOptions?: ProgramOptions) =>
-    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
+    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript))
   return {
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),
     program: (code, programOptions) => wrap(start(code, programOptions)),
-    compile: (code) => compileProgram(code, setup.modules),
+    compile: (code, compileOptions) => compileProgram(code, compileOptions, setup.modules),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
   }
 }

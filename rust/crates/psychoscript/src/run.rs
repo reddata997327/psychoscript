@@ -36,14 +36,14 @@ pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
 /// Owned source form of a running or compiled program, kept for snapshots.
 #[derive(Clone)]
 pub(crate) enum CompiledSource {
-    Single(Arc<str>),
+    Single(Arc<str>, bool),
     Linked { entry: String, sources: Vec<Source> },
 }
 
 impl CompiledSource {
     pub(crate) fn entry_code(&self) -> Arc<str> {
         match self {
-            CompiledSource::Single(c) => c.clone(),
+            CompiledSource::Single(c, _) => c.clone(),
             CompiledSource::Linked { entry, sources } => sources
                 .iter()
                 .find(|s| s.name == *entry)
@@ -138,16 +138,18 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 /// Parses and compiles a program (single source or linked sources), or the diagnostic a run of it would fail with.
 pub fn compile_input(
     input: ProgramSource<'_>,
+    typescript: bool,
     modules: &[(String, Module)],
 ) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
     match input {
         ProgramSource::Single(code) => {
-            let program = compile(code, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
+            let program =
+                compile(code, typescript, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
             let code_arc: Arc<str> = Arc::from(code);
             Ok(Compiled(Arc::new(CompiledProgram {
                 code: code_arc.clone(),
-                source: CompiledSource::Single(code_arc),
+                source: CompiledSource::Single(code_arc, typescript),
                 program,
                 atoms,
             })))
@@ -189,14 +191,14 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// Compiles on the caller's thread when the program's syntax is shallow enough to compile within the run's stack
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
 /// more native stack for deep syntax, so only compiling moves.
-pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
+pub fn compile(code: &str, typescript: bool, atoms: &mut Strings) -> Result<Program, CompileError> {
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let short = code.len().saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
     let levels = match short {
         true => code.len(),
-        false => nesting::bound(code),
+        false => nesting::bound(code, typescript),
     };
-    on_compile_stack(levels, || compiler::compile(code, atoms))?
+    on_compile_stack(levels, || compiler::compile(code, typescript, atoms))?
 }
 
 /// Runs a compile of sources nested no deeper than `levels`: on the caller's thread when that fits in the run's
@@ -268,10 +270,15 @@ pub fn start(
         ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms) {
+            match compile(code, options.typescript, &mut atoms) {
                 Ok(p) => {
                     let arc: Arc<str> = Arc::from(code);
-                    (arc.clone(), CompiledSource::Single(arc), p, atoms)
+                    (
+                        arc.clone(),
+                        CompiledSource::Single(arc, options.typescript),
+                        p,
+                        atoms,
+                    )
                 }
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
             }
@@ -340,14 +347,18 @@ pub fn start_for_resume(
     let setup = rt.setup();
     let mut atoms = Strings::fresh();
     let (code, compiled_source, mut program) = match restored.source {
-        crate::snapshot::RestoredSource::Single(code) => {
-            let program = compile(&code, &mut atoms).map_err(|_| {
+        crate::snapshot::RestoredSource::Single(code, typescript) => {
+            let program = compile(&code, typescript, &mut atoms).map_err(|_| {
                 crate::snapshot::SnapshotError::new(
                     "Source main does not compile in this build, so it can't resume.",
                 )
             })?;
             let arc: Arc<str> = Arc::from(code);
-            (arc.clone(), CompiledSource::Single(arc), program)
+            (
+                arc.clone(),
+                CompiledSource::Single(arc, typescript),
+                program,
+            )
         }
         crate::snapshot::RestoredSource::Linked { entry, sources } => {
             let input = Sources {

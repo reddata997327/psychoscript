@@ -430,11 +430,17 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let limits = *vm.limits;
     let metadata = vm.host.run.metadata();
     let source_header = match c.source {
-        crate::run::CompiledSource::Single(code) => json!({
-            "code": code.as_ref(),
-            "hash": hex(hash(code.as_bytes())),
-            "bytecode": bytecode_hash(&program),
-        }),
+        crate::run::CompiledSource::Single(code, typescript) => {
+            let mut obj = json!({
+                "code": code.as_ref(),
+                "hash": hex(hash(code.as_bytes())),
+                "bytecode": bytecode_hash(&program),
+            });
+            if *typescript {
+                obj["typescript"] = json!(true);
+            }
+            obj
+        }
         crate::run::CompiledSource::Linked { entry, sources } => json!({
             "entry": entry,
             "sources": sources.iter().map(|s| json!({
@@ -1010,8 +1016,8 @@ fn compile_for_snapshot(
     atoms: &mut crate::strings::Strings,
 ) -> R<crate::bytecode::Program> {
     match source {
-        crate::run::CompiledSource::Single(code) => {
-            crate::run::compile(code, atoms).map_err(|e| SnapshotError::new(e.message))
+        crate::run::CompiledSource::Single(code, typescript) => {
+            crate::run::compile(code, *typescript, atoms).map_err(|e| SnapshotError::new(e.message))
         }
         crate::run::CompiledSource::Linked { entry, sources } => {
             let input = crate::Sources {
@@ -2199,7 +2205,7 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 
 /// The saved program source(s) read from a snapshot header.
 pub enum RestoredSource {
-    Single(String),
+    Single(String, bool),
     Linked {
         entry: String,
         sources: Vec<crate::Source>,
@@ -2256,10 +2262,16 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         RestoredSource::Linked { entry, sources }
     } else {
         let code = string(field(source_obj, "code")?)?;
+        let typescript = match source_obj.get("typescript") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| invalid("a source typescript flag is not a boolean."))?,
+        };
         if field(source_obj, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
             return Err(SnapshotError::new("Source main does not match its hash."));
         }
-        RestoredSource::Single(code)
+        RestoredSource::Single(code, typescript)
     };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));

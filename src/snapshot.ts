@@ -36,7 +36,7 @@ export type CaptureOptions = {
 
 export type RestoreOptions = {
   /** Parses a saved program source (cached by text). */
-  readonly parse: (code: string) => Source
+  readonly parse: (code: string, typescript?: boolean) => Source
   /** Links and compiles saved linked-module sources. */
   readonly compileLinked?: (
     entry: string,
@@ -201,6 +201,7 @@ export const captureVm = (
         code: source.code,
         hash: hash(source.code),
         bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+        ...(source.typescript ? { typescript: true } : {}),
         ...(source.host ? { host: true } : {}),
       })),
       limits: options.limits ?? { timeoutMs: null, maxOutputBytes: null },
@@ -258,7 +259,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   } else {
     for (const source of header.sources) {
       if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
-      const parsed = options.parse(source.code)
+      const parsed = options.parse(source.code, source.typescript)
       if (parsed.id !== source.id || vm.sourceCodes.has(source.id)) {
         throw new SnapshotError(`Source ${source.id} is not a program source.`)
       }
