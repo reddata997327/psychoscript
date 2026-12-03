@@ -67,7 +67,7 @@ oxc_syntax = "0.159"
 # compile), and a class is folded for case by intervals (b1f6521 compiles `[\S\W]` under `iv` nine times slower
 # than 0.12.0 did). Psychoscript cannot publish to crates.io on a git dependency until it vendors these commits or
 # upstream merges and releases them.
-regress = { git = "https://github.com/simonklee/regress", rev = "85b62c8ac9cb727876fbe583c1c60c8deef4d3f1", default-features = false, features = ["std", "utf16"] }
+regress = { git = "https://github.com/reddata997327/regress", rev = "85b62c8ac9cb727876fbe583c1c60c8deef4d3f1", default-features = false, features = ["std", "utf16"] }
 rustc-hash = "2"
 # `float_roundtrip`: a saved state's numbers read back from `to_bytes` exactly, not to the nearest few ulps.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
